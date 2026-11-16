@@ -1165,6 +1165,8 @@ struct Watched {
 ///    back into the input box).
 async fn interrupt_loop(sh: Sh) {
     let mut sizes: HashMap<String, u64> = HashMap::new();
+    // Per session: whether Claude has answered this turn yet.
+    let mut turns: HashMap<String, bool> = HashMap::new();
     let mut footer = FooterWatch::default();
     let mut tick = tokio::time::interval(Duration::from_millis(700));
     loop {
@@ -1188,22 +1190,34 @@ async fn interrupt_loop(sh: Sh) {
         };
         let live: HashSet<&String> = working.iter().map(|w| &w.sid).collect();
         sizes.retain(|k, _| live.contains(k));
+        turns.retain(|k, _| live.contains(k));
         footer.retain(&live);
         for Watched { sid, path, win, last_event, waiting } in &working {
             let mut stopped = false;
+            // Whether Claude has written anything this turn, as of the last look at the file.
+            let mut answered = false;
             if let Some(path) = path {
                 if let Ok(meta) = tokio::fs::metadata(path).await {
                     let len = meta.len();
                     let prev = sizes.insert(sid.clone(), len);
-                    // A waiting session's interrupt may already be in the file when it is
-                    // first looked at; a working one's record can only come later.
-                    if prev.is_some_and(|p| p != len) || (*waiting && prev.is_none()) {
-                        stopped = transcript_ends_interrupted(Path::new(path)).unwrap_or(false);
+                    if prev != Some(len) {
+                        let turn = transcript_turn(Path::new(path)).unwrap_or(Turn::NotYet);
+                        // A waiting session's interrupt may already be in the file when it
+                        // is first looked at; a working one's can only come later (what is
+                        // there at first is the last turn's).
+                        stopped = turn == Turn::Interrupted && (*waiting || prev.is_some());
+                        answered = turn == Turn::Answered;
+                        turns.insert(sid.clone(), answered);
+                    } else {
+                        answered = turns.get(sid).copied().unwrap_or(false);
                     }
                 }
             }
             // Give a fresh turn a moment to draw its spinner before trusting the screen.
-            if !stopped && !*waiting && now.saturating_sub(*last_event) > 1500 {
+            // Once Claude has answered, an Esc leaves its mark in the transcript, so the
+            // screen is only needed before that: long thinking, a scrolled-back pane or a
+            // tall task list hide the spinner, and must not put a busy session to sleep.
+            if !stopped && !*waiting && !answered && now.saturating_sub(*last_event) > 1500 {
                 if let Some(win) = win {
                     if let Ok(text) = kitty::rc(&["get-text", &format!("--match=id:{win}"), "--extent=screen"]).await {
                         stopped = footer.look(sid, &text);
@@ -1305,6 +1319,11 @@ impl FooterWatch {
     /// One look at a working session's screen; true when Claude has stopped.
     pub fn look(&mut self, sid: &str, screen: &str) -> bool {
         let n = self.idle.entry(sid.to_string()).or_insert(0);
+        // Scrolled back through the conversation, the spinner is off screen: such a
+        // look proves nothing either way.
+        if screen.to_lowercase().contains("jump to bottom") {
+            return false;
+        }
         if screen_shows_busy(screen) {
             self.footer_known = true;
             *n = 0;
@@ -1327,14 +1346,31 @@ impl FooterWatch {
 /// Whether Claude's screen says it is busy: its footer ("… esc to interrupt") or its
 /// spinner line ("✽ Skedaddling… (12s · thinking)"). Both, because a status line (the
 /// deck uses one to learn about usage limits) makes Claude drop the footer's hint.
+/// The spinner is looked for anywhere: a task list, agents or a tip under it can push
+/// it far from the bottom, and its shape is specific enough not to need the place.
 pub fn screen_shows_busy(screen: &str) -> bool {
-    let near: Vec<&str> = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(14).collect();
-    near.iter().take(8).any(|l| l.to_lowercase().contains("esc to interrupt")) || near.iter().any(|l| is_spinner(l))
+    let near: Vec<&str> = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(8).collect();
+    near.iter().any(|l| l.to_lowercase().contains("esc to interrupt")) || screen.lines().any(is_spinner)
 }
 
-/// "✽ Skedaddling… (12s · ↓ 1.2k tokens)": a verb, an ellipsis, and the seconds so
-/// far in parentheses. The line is gone as soon as the turn ends or is cancelled.
+/// The frames Claude's spinner cycles through.
+const SPINNER_FRAMES: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*'];
+
+/// "✽ Skedaddling… (12s · ↓ 1.2k tokens)": a frame, the verb (or the task at hand)
+/// and an ellipsis, then the time so far in parentheses. The time is missing early in
+/// a turn ("✻ Thinking…", "✻ Thinking… (thinking)") and whenever the pane is too narrow
+/// for it, so the line is known by its frame at the very start of the line: Claude's
+/// prose is indented, its tool calls start with "●", and a finished turn's line
+/// ("✻ Cooked for 4s") has no ellipsis. The line is gone as soon as the turn ends or
+/// is cancelled.
 fn is_spinner(line: &str) -> bool {
+    let mut chars = line.chars();
+    if chars.next().is_some_and(|c| SPINNER_FRAMES.contains(&c)) && chars.next() == Some(' ') {
+        let rest = chars.as_str();
+        if rest.starts_with(|c: char| c.is_alphabetic()) && rest.contains('…') {
+            return true;
+        }
+    }
     line.match_indices("… (").any(|(i, m)| {
         let rest = &line[i + m.len()..];
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
@@ -1342,20 +1378,42 @@ fn is_spinner(line: &str) -> bool {
     })
 }
 
-/// Whether the conversation (ignoring Claude's bookkeeping records, which keep
-/// being appended after it) ends with the user interrupting.
-pub fn transcript_ends_interrupted(path: &Path) -> Result<bool> {
+/// Where a turn stands, from the end of its transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// The conversation ends with the user interrupting.
+    Interrupted,
+    /// Claude has written something this turn (a message, or a tool's result). From
+    /// here on an Esc always leaves "[Request interrupted by user]" behind.
+    Answered,
+    /// Nothing from Claude yet this turn, or nothing to tell.
+    NotYet,
+}
+
+/// Where the current turn stands, from the transcript's last real message (Claude's
+/// bookkeeping records keep being appended after it): the user's prompt, Claude's
+/// reply or a tool's result, or the interrupt marker.
+pub fn transcript_turn(path: &Path) -> Result<Turn> {
     // Request blobs can be large; read enough to reach the last real message.
     let text = read_tail(path, 512 * 1024)?;
     for line in text.lines().rev() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        match v.get("type").and_then(Value::as_str) {
-            Some("user") => return Ok(line.contains("[Request interrupted by user")),
-            Some("assistant") => return Ok(false),
-            _ => continue,
+        if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
         }
+        let kind = v.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("user" | "assistant")) {
+            continue;
+        }
+        if line.contains("[Request interrupted by user") {
+            return Ok(Turn::Interrupted);
+        }
+        let tool_result = v.pointer("/message/content").and_then(Value::as_array).is_some_and(|c| {
+            c.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        });
+        return Ok(if kind == Some("assistant") || tool_result { Turn::Answered } else { Turn::NotYet });
     }
-    Ok(false)
+    Ok(Turn::NotYet)
 }
 
 /// The last `max` bytes of a file (a transcript only grows; what matters is at the end).
@@ -1658,12 +1716,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.jsonl");
         std::fs::write(&p, "{\"type\":\"assistant\"}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n").unwrap();
-        assert!(transcript_ends_interrupted(&p).unwrap());
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Interrupted);
         std::fs::write(&p, "{\"type\":\"user\",\"text\":\"[Request interrupted by user]\"}\n{\"type\":\"assistant\"}\n").unwrap();
-        assert!(!transcript_ends_interrupted(&p).unwrap());
+        assert_ne!(transcript_turn(&p).unwrap(), Turn::Interrupted);
         // Bookkeeping records after the marker don't hide it.
         std::fs::write(&p, "{\"type\":\"assistant\"}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n{\"type\":\"last-prompt\"}\n{\"type\":\"mode\"}\nnot json\n{\"type\":\"bridge-session\"}\n").unwrap();
-        assert!(transcript_ends_interrupted(&p).unwrap());
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Interrupted);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1876,11 +1934,66 @@ mod tests {
     }
 
     #[test]
+    fn footer_watch_ignores_a_scrolled_back_pane() {
+        let mut w = FooterWatch::default();
+        assert!(!w.look("a", "✻ Thinking… (3s)\n  esc to interrupt\n"));
+        let scrolled = "  4. Sends hold the state lock.  Jump to bottom (ctrl+End) ↓ freeze.\n────\n❯ \n────\n  footer\n";
+        for _ in 0..5 {
+            assert!(!w.look("a", scrolled), "the spinner is merely off screen");
+        }
+    }
+
+    #[test]
+    fn spinner_far_above_a_task_list_still_counts() {
+        let mut screen = String::from("✻ Imagining… (2m 4s · ↓ 6.3k tokens · thinking)\n");
+        for i in 0..20 {
+            screen.push_str(&format!("  ◻ task {i}\n"));
+        }
+        screen.push_str("────\n❯ \n────\n  5h 9% (4h 53m)\n  ⏵⏵ auto mode on · ← 1 agent\n");
+        assert!(screen_shows_busy(&screen));
+    }
+
+    #[test]
+    fn spinner_without_its_timer() {
+        // Early in a turn, or in a pane too narrow for the time, there is only the verb.
+        for line in ["✻ Thinking…", "✻ Thinking… (thinking)", "* Imagining…", "· Fixing the parser bug…", "✢ Compacting conversation…"] {
+            assert!(screen_shows_busy(&format!("● Earlier answer\n\n{line}\n────\n❯ \n────\n  5h 9% (4h 53m)\n")), "{line}");
+        }
+        // Not spinners: a tool call, a finished turn, indented prose, a bare bullet.
+        for line in ["● Running 2 shell commands…", "✻ Cooked for 3m 2s · done 10:50 PM", "  * Loading… is what it said", "* …", "· "] {
+            assert!(!screen_shows_busy(&format!("{line}\n────\n❯ \n────\n  footer\n")), "{line}");
+        }
+    }
+
+    #[test]
+    fn transcript_turn_tells_whether_claude_answered_this_turn() {
+        let d = tmpdir("turn");
+        let p = d.join("t.jsonl");
+        let before = "{\"type\":\"user\",\"message\":{\"content\":\"old prompt\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\"}]}}\n";
+        // The new prompt, then bookkeeping: nothing from Claude yet this turn.
+        let prompt = "{\"type\":\"user\",\"message\":{\"content\":\"new prompt\"}}\n{\"type\":\"last-prompt\"}\n";
+        std::fs::write(&p, format!("{before}{prompt}")).unwrap();
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::NotYet);
+        // A tool's result (Claude is thinking about it) counts as answered.
+        let result = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"x\"}]}}\n{\"type\":\"mode\"}\n";
+        std::fs::write(&p, format!("{before}{prompt}{result}")).unwrap();
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Answered);
+        // A subagent's records say nothing about the main conversation.
+        let side = "{\"type\":\"assistant\",\"isSidechain\":true}\n";
+        std::fs::write(&p, format!("{before}{prompt}{side}")).unwrap();
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::NotYet);
+        let esc = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n";
+        std::fs::write(&p, format!("{before}{prompt}{result}{esc}")).unwrap();
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Interrupted);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn footer_watch_fails_safe_on_an_unknown_footer() {
         // A Claude whose footer we can't read: never call it stopped.
         let mut w = FooterWatch::default();
         for _ in 0..10 {
-            assert!(!w.look("a", "✻ Working… (press Esc to stop)\n"));
+            assert!(!w.look("a", "  Working (press Esc to stop)\n"));
         }
         // Once the footer has been seen anywhere, an idle screen means stopped.
         assert!(!w.look("b", "… esc to interrupt"));
@@ -1918,17 +2031,17 @@ mod tests {
     #[test]
     fn transcript_readers_cope_with_odd_files() {
         let d = tmpdir("transcripts");
-        assert!(transcript_ends_interrupted(&d.join("missing.jsonl")).is_err());
+        assert!(transcript_turn(&d.join("missing.jsonl")).is_err());
         assert!(transcript_last_model(&d.join("missing.jsonl")).is_err());
         let p = d.join("t.jsonl");
         std::fs::write(&p, "").unwrap();
-        assert!(!transcript_ends_interrupted(&p).unwrap());
+        assert_ne!(transcript_turn(&p).unwrap(), Turn::Interrupted);
         assert_eq!(transcript_last_model(&p).unwrap(), None);
         // A huge record before the end: only the tail is read, the answer is still found.
         let big = format!("{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-opus-5-5\",\"content\":\"{}\"}}}}\n", "x".repeat(3 << 20));
         std::fs::write(&p, format!("{big}{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-haiku-5-5\"}}}}\n")).unwrap();
         assert_eq!(transcript_last_model(&p).unwrap().as_deref(), Some("claude-haiku-5-5"));
-        assert!(!transcript_ends_interrupted(&p).unwrap());
+        assert_ne!(transcript_turn(&p).unwrap(), Turn::Interrupted);
         std::fs::remove_dir_all(d).unwrap();
     }
 

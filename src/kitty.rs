@@ -124,6 +124,45 @@ pub async fn kitten(args: &[&str]) -> Result<String> {
     rc(&full).await
 }
 
+/// The folder of a pane's first process (run-session in a deck pane, the shell in a
+/// plain one): what kitty's `--cwd=root` promises. Kitty 0.47 only honours it when it
+/// reports a folder; when it launches, it takes the newest foreground process's, and
+/// Claude leaves daemons there (wl-copy sits in /), so a split opened in /. New panes
+/// get the pane they were opened from instead and look its folder up here.
+pub fn root_cwd(win: u64) -> Option<std::path::PathBuf> {
+    let sock = paths::kitty_socket();
+    let out = std::process::Command::new("kitty")
+        .arg("@")
+        .arg("--to")
+        .arg(format!("unix:{}", sock.display()))
+        .args(["ls", &format!("--match=id:{win}")])
+        .env("KITTY_CONFIG_DIRECTORY", paths::kitty_config_dir())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let (pid, cwd) = window_root(&String::from_utf8_lossy(&out.stdout), win)?;
+    let dir = pid
+        .and_then(|p| std::fs::canonicalize(format!("/proc/{p}/cwd")).ok())
+        .or_else(|| cwd.map(Into::into))?;
+    dir.is_dir().then_some(dir)
+}
+
+/// A window's root process and kitty's idea of its folder, from `kitty @ ls`.
+pub fn window_root(ls: &str, win: u64) -> Option<(Option<u64>, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(ls).ok()?;
+    let w = v
+        .as_array()?
+        .iter()
+        .flat_map(|ow| ow["tabs"].as_array().into_iter().flatten())
+        .flat_map(|t| t["windows"].as_array().into_iter().flatten())
+        .find(|w| w["id"].as_u64() == Some(win))?;
+    Some((w["pid"].as_u64(), w["cwd"].as_str().map(String::from)))
+}
+
 pub async fn launch(placement: crate::proto::Placement, cwd: &str, cmd: &[String], near: Option<u64>) -> Result<u64> {
     use crate::proto::Placement::*;
     let mut args: Vec<String> = vec!["launch".into()];
@@ -197,6 +236,23 @@ mod tests {
         assert!(clean_tail("", 5).is_empty());
         assert!(clean_tail("\n\n  \n", 5).is_empty());
         assert!(clean_tail("one\ntwo", 0).is_empty());
+    }
+
+    #[test]
+    fn finds_a_windows_root() {
+        let ls = r#"[{"tabs":[{"windows":[{"id":4,"pid":10,"cwd":"/a"}]},{"windows":[{"id":5,"pid":11,"cwd":"/b"}]}]}]"#;
+        assert_eq!(window_root(ls, 5), Some((Some(11), Some("/b".into()))));
+        assert_eq!(window_root(ls, 9), None);
+        assert_eq!(window_root("not json", 5), None);
+    }
+
+    #[test]
+    fn new_panes_name_the_pane_they_come_from() {
+        // Every key that opens a session beside or after a pane must pass it along:
+        // kitty's own --cwd=root is not to be trusted (see root_cwd).
+        for line in KITTY_CONF.lines().filter(|l| l.starts_with("map ") && l.contains("--cwd=root")) {
+            assert!(line.contains("--from @active-kitty-window-id"), "{line}");
+        }
     }
 
     #[test]

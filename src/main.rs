@@ -143,6 +143,9 @@ enum Cmd {
         exec: bool,
         #[arg(long, value_enum, default_value = "tab")]
         placement: Placement,
+        /// The kitty pane this was opened from: start in its folder.
+        #[arg(long, value_name = "WINDOW")]
+        from: Option<String>,
     },
     /// The session overview (ctrl+shift+o).
     Overview,
@@ -152,6 +155,9 @@ enum Cmd {
         sid: Option<String>,
         #[arg(long)]
         resume: Option<String>,
+        /// The kitty pane this was opened from: start in its folder.
+        #[arg(long, value_name = "WINDOW")]
+        from: Option<String>,
         #[arg(last = true)]
         extra: Vec<String>,
     },
@@ -389,6 +395,16 @@ fn exec_session(dir: &str) -> Result<()> {
     Err(err.into())
 }
 
+/// Move into the folder of the kitty pane a new pane was opened from (`--from`, which
+/// kitty fills in with the pane's id). Without one, or if it can't be found, the
+/// folder kitty started us in stays.
+fn enter_folder_of(from: Option<&str>) {
+    let Some(win) = from.and_then(|w| w.parse::<u64>().ok()) else { return };
+    if let Some(dir) = kitty::root_cwd(win) {
+        let _ = std::env::set_current_dir(dir);
+    }
+}
+
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Open { dir } => {
@@ -497,14 +513,20 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Digest { since } => ok(Request::Digest { since }),
         Cmd::Restore => ok(Request::Restore),
         Cmd::Quit => ok(Request::Quit),
-        Cmd::Pick { exec, placement } => match picker::pick()? {
-            picker::Picked::Project(dir) if exec => exec_session(&dir),
-            picker::Picked::Project(dir) => ok(Request::New { cwd: Some(dir), placement, pick: false }),
-            picker::Picked::Restore => ok(Request::Restore),
-            picker::Picked::Cancel => Ok(()),
-        },
+        Cmd::Pick { exec, placement, from } => {
+            enter_folder_of(from.as_deref());
+            match picker::pick()? {
+                picker::Picked::Project(dir) if exec => exec_session(&dir),
+                picker::Picked::Project(dir) => ok(Request::New { cwd: Some(dir), placement, pick: false }),
+                picker::Picked::Restore => ok(Request::Restore),
+                picker::Picked::Cancel => Ok(()),
+            }
+        }
         Cmd::Overview => picker::overview(),
-        Cmd::RunSession { sid, resume, extra } => std::process::exit(run_session::run(sid, resume, extra)),
+        Cmd::RunSession { sid, resume, from, extra } => {
+            enter_folder_of(from.as_deref());
+            std::process::exit(run_session::run(sid, resume, extra))
+        }
         Cmd::Hook => {
             hook::run();
             Ok(())
