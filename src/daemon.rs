@@ -994,29 +994,23 @@ pub fn banner_model(screen: &str) -> Option<String> {
 /// The model of the latest real reply in a transcript (Claude's own canned
 /// messages say "<synthetic>" and are skipped).
 pub fn transcript_last_model(path: &Path) -> Result<Option<String>> {
-    let text = read_tail(path, 1024 * 1024)?;
-    for line in text.lines().rev() {
+    scan_back(path, 1024 * 1024, |line| {
         // "/model" answers at once with "Set model to `Sonnet 5.5` …" and fires no hook;
         // waiting for the next reply would leave the old model on screen until then.
         if line.contains("Set model to") {
             if let Some(m) = set_model_notice(line) {
-                return Ok(Some(m));
+                return Some(m);
             }
         }
         if !line.contains("\"assistant\"") {
-            continue;
+            return None;
         }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let v = serde_json::from_str::<Value>(line).ok()?;
         if v.get("type").and_then(Value::as_str) != Some("assistant") {
-            continue;
+            return None;
         }
-        if let Some(m) = v.pointer("/message/model").and_then(Value::as_str) {
-            if !m.starts_with('<') {
-                return Ok(Some(m.to_string()));
-            }
-        }
-    }
-    Ok(None)
+        v.pointer("/message/model").and_then(Value::as_str).filter(|m| !m.starts_with('<')).map(String::from)
+    })
 }
 
 /// The model named by a transcript record of the `/model` command
@@ -1394,26 +1388,44 @@ pub enum Turn {
 /// bookkeeping records keep being appended after it): the user's prompt, Claude's
 /// reply or a tool's result, or the interrupt marker.
 pub fn transcript_turn(path: &Path) -> Result<Turn> {
-    // Request blobs can be large; read enough to reach the last real message.
-    let text = read_tail(path, 512 * 1024)?;
-    for line in text.lines().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+    let turn = scan_back(path, 512 * 1024, |line| {
+        let v = serde_json::from_str::<Value>(line).ok()?;
         if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-            continue;
+            return None;
         }
         let kind = v.get("type").and_then(Value::as_str);
         if !matches!(kind, Some("user" | "assistant")) {
-            continue;
+            return None;
         }
         if line.contains("[Request interrupted by user") {
-            return Ok(Turn::Interrupted);
+            return Some(Turn::Interrupted);
         }
         let tool_result = v.pointer("/message/content").and_then(Value::as_array).is_some_and(|c| {
             c.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
         });
-        return Ok(if kind == Some("assistant") || tool_result { Turn::Answered } else { Turn::NotYet });
+        Some(if kind == Some("assistant") || tool_result { Turn::Answered } else { Turn::NotYet })
+    })?;
+    Ok(turn.unwrap_or(Turn::NotYet))
+}
+
+/// The first record, from the end of a transcript, that `pick` makes something of.
+/// Records can be huge (a request blob holds the whole request: over a megabyte in a
+/// long session; a tool result can carry images), so a fixed window can hold nothing
+/// but the tail of one of them; a cut record doesn't parse. When nothing turns up, the
+/// window grows until it covers the file.
+fn scan_back<T>(path: &Path, start: u64, mut pick: impl FnMut(&str) -> Option<T>) -> Result<Option<T>> {
+    let len = std::fs::metadata(path)?.len();
+    let mut window = start.max(1);
+    loop {
+        let text = read_tail(path, window)?;
+        if let Some(found) = text.lines().rev().find_map(&mut pick) {
+            return Ok(Some(found));
+        }
+        if window >= len {
+            return Ok(None);
+        }
+        window = window.saturating_mul(4);
     }
-    Ok(Turn::NotYet)
 }
 
 /// The last `max` bytes of a file (a transcript only grows; what matters is at the end).
@@ -1985,6 +1997,20 @@ mod tests {
         let esc = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n";
         std::fs::write(&p, format!("{before}{prompt}{result}{esc}")).unwrap();
         assert_eq!(transcript_turn(&p).unwrap(), Turn::Interrupted);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn transcript_turn_sees_past_a_huge_request_blob() {
+        // A long session's request blob outgrows any fixed window. Mid-turn, while a
+        // tool runs, it follows the tool call: the turn must still read as answered,
+        // or the screen alone decides and a busy session falls asleep.
+        let d = tmpdir("turn-blob");
+        let p = d.join("t.jsonl");
+        let call = "{\"type\":\"user\",\"message\":{\"content\":\"prompt\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"}]}}\n";
+        let blob = format!("{{\"type\":\"api-request-blob\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}\n", "x".repeat(3 * 1024 * 1024));
+        std::fs::write(&p, format!("{call}{blob}{{\"type\":\"api-request\"}}\n{{\"type\":\"attachment\"}}\n")).unwrap();
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Answered);
         std::fs::remove_dir_all(d).unwrap();
     }
 
