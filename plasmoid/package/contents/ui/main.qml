@@ -97,6 +97,12 @@ PlasmoidItem {
         run("place " + shellQuote(sid) + where, afterPeek(() => fetchPanes()))
     }
 
+    /// Move the divider between panes `a` and `b` (kitty windows, `a` before it) so the
+    /// side holding `a` gets `share` (0 to 1) of that split.
+    function resizeSplit(a, b, share) {
+        run("resize " + a + " " + b + " " + share.toFixed(4), () => fetchPanes())
+    }
+
     /// Spread one deck tab's sessions into tabs of their own.
     function untileGroup(group) {
         if (group.tab !== null && group.tab !== undefined) run("untile --tab " + group.tab, () => fetchPanes())

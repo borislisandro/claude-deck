@@ -138,7 +138,8 @@ through every state on your panel, with no kitty and no Claude involved. Ctrl+C 
 2. **F4** adds a session in a new tab, **F5** beside this one, **F6** below.
 3. Go do something else. Yellow means Claude needs you, a sleeping critter means it's done.
    Click it, or press **Meta+Shift+C** from anywhere.
-4. Quit when you're done. Next time, the picker or **Ctrl+Shift+R** restores every conversation.
+4. Quit when you're done. Next time, the picker or **Ctrl+Shift+R** restores every conversation. The picker
+   keeps the last 10 closed workspaces, so starting something else first doesn't lose the old layout.
 
 ### More
 
@@ -162,9 +163,12 @@ A session that has waited unseen for over a minute shows its wait time beside th
 A turn that ended on an API error (rate limit, overload) gets a small red `!`.
 
 The island always follows the deck's order: tabs left to right, and panes within a tab in reading
-order. Move a tab and the island follows. With more than 5 sessions (configurable) the island
-shows one critter per tab: the tab's most urgent session, with a count badge. With more than 5
-tabs as well, it shows one count per state.
+order. Move a tab and the island follows. It shows 5 critters at most and takes up to 20% of its
+screen's width (both configurable). When it runs out of room it gets leaner, one step at a time:
+it drops the wait times and moves the critters closer together, then shows one critter per tab
+(the tab's most urgent session, with a count badge), then one critter followed by a status light
+per session (each light still hovers and clicks), and finally one count per state. A portrait
+screen therefore gets a leaner island than a wide one, without you changing anything.
 
 Inside the deck, each kitty tab title carries the same information:
 
@@ -273,7 +277,9 @@ Claude Code tells only its status line how full your 5-hour and weekly limits ar
 reset (Pro, Max and Ultra plans). Deck sessions therefore run with `claude-deck statusline` as
 their status line: it hands the numbers to the daemon, and shows `5h 23% (2h 10m) · 7d 41% (3d 2h)`
 under the prompt. The island's popup shows what is left of each, right under its title, with
-when it resets. When a window's reset time passes, the daemon tells you, with a notification, a
+when it resets. The island shows them too, without opening anything: the divider beside the
+chevron turns into two thin bars, 5-hour then weekly, filled with what is left and colored like
+the popup's meters (green, yellow under half, red under a fifth). Hover the chevron for the figures. When a window's reset time passes, the daemon tells you, with a notification, a
 sound, and a phone ping if you enabled those. The daemon keeps its own clock, so it tells you even
 after every session is closed.
 
@@ -333,7 +339,8 @@ claude-deck send <sid> run the tests           # type a prompt into a session an
 claude-deck place <sid> --next-to <kitty window> --side left   # no --next-to: its own tab
 claude-deck panes              # every tab's panes and where they sit, as JSON
 claude-deck watch              # the full state as JSON, a line per change
-claude-deck restore            # reopen the saved workspace (skips what is already open)
+claude-deck restore [N]        # reopen a closed workspace, 0 = the last (skips what is already open)
+claude-deck workspaces         # list the last 10 closed workspaces
 claude-deck upgrade            # swap in a newly built binary; the deck and its sessions stay
 claude-deck quit               # save the workspace and close the deck
 ```
@@ -358,7 +365,8 @@ deck, for example to feed your own status bar.
 | Claude-orange critters (off: the panel's text color) | on |
 | Draw the island background (off: let Panel Colorizer style it) | on |
 | Session list button | right end |
-| Collapse above N sessions | 5 |
+| Most critters shown | 5 |
+| Widest island (share of the screen's width, 0 for no limit) | 20% |
 | Colors for working / needs you / your turn / in background / exited | green / amber / red / purple / grey |
 | Path to the `claude-deck` binary | `~/.local/bin/claude-deck` |
 

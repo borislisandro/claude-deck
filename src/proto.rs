@@ -88,6 +88,9 @@ pub enum Request {
     /// Move a session's pane to `side` of the pane `next_to` (any tab), or, with no
     /// `next_to`, into a tab of its own.
     Place { sid: String, next_to: Option<u64>, side: Option<Side> },
+    /// Move the divider between kitty windows `a` and `b` (`a` before it): `bias` is
+    /// the share of the split that holds `a`, from 0 to 1.
+    Resize { a: u64, b: u64, bias: f64 },
     /// `force`: no "Claude is still working" question (the panel already asked).
     Close { sid: String, #[serde(default)] force: bool },
     CloseWindow { kitty_window: u64 },
@@ -98,7 +101,8 @@ pub enum Request {
     Send { sid: String, text: String },
     /// `since`: only sessions that began waiting after this (unix ms).
     Digest { #[serde(default)] since: u64 },
-    Restore,
+    /// `index`: which closed workspace, 0 the most recent.
+    Restore { #[serde(default)] index: usize },
     Quit,
 }
 

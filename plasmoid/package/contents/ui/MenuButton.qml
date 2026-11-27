@@ -2,11 +2,14 @@
  * The island's popup button: a small pixel chevron at one end of the pill, set
  * apart from the critters by a thin divider. Its click area runs out to the end
  * of the pill, so it's easy to hit without aiming.
+ * Once Claude has reported the usage limits, the divider becomes two thin gauges,
+ * 5-hour then weekly (in reading order), and hovering the button gives the figures.
  */
 import QtQuick
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 import org.kde.kirigami as Kirigami
+import "logic.js" as Logic
 
 PlasmaCore.ToolTipArea {
     id: button
@@ -27,23 +30,47 @@ PlasmaCore.ToolTipArea {
         ? (deckRoot.deck.counts && deckRoot.deck.counts.needs_you > 0 ? Plasmoid.configuration.colorNeedsYou : Plasmoid.configuration.colorYourTurn)
         : Kirigami.Theme.textColor
 
+    readonly property var meters: deckRoot.usageMeters
+    readonly property bool showUsage: meters.length === 2
+
     readonly property real gap: px * 2
-    implicitWidth: chevron.width + gap + divider.width
+    implicitWidth: chevron.width + gap + (showUsage ? gauges.width : divider.width)
     implicitHeight: px * 8
 
     mainText: button.open ? i18n("Close the session list") : i18n("Show sessions")
-    subText: deckRoot.running ? deckRoot.deck.summary : ""
+    subText: !deckRoot.running ? ""
+        : [deckRoot.deck.summary].concat(Logic.usageLines(meters)).filter(l => l.length > 0).join("\n")
+    textFormat: Text.PlainText
     location: Plasmoid.location
 
-    // Thin divider between the critters and the button.
+    // Thin divider between the critters and the button, until usage is known.
     Rectangle {
         id: divider
+        visible: !button.showUsage
         width: 1
         height: button.px * 6
         anchors.verticalCenter: parent.verticalCenter
         x: button.onLeft ? parent.width - width : 0
         color: Kirigami.Theme.textColor
         opacity: 0.18
+    }
+
+    // What is left of the 5-hour and weekly limits, as tall as a critter.
+    Row {
+        id: gauges
+        visible: button.showUsage
+        spacing: Math.max(2, button.px)
+        anchors.verticalCenter: parent.verticalCenter
+        x: button.onLeft ? parent.width - width : 0
+        Repeater {
+            model: button.showUsage ? 2 : 0
+            delegate: UsageGauge {
+                required property int index
+                info: button.meters[index] || { known: false }
+                width: Math.max(3, Math.round(button.px * 1.5))
+                height: button.px * 8
+            }
+        }
     }
 
     // Hover halo.

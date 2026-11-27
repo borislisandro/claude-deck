@@ -9,8 +9,12 @@
       <default></default>
     </entry>
     <entry name="collapseAfter" type="Int">
-      <label>Show per-state counts instead of one icon per session above this many sessions</label>
+      <label>At most this many critters on the island (above it: one per tab, then lights or counts)</label>
       <default>5</default>
+    </entry>
+    <entry name="maxScreenShare" type="Int">
+      <label>How much of its screen's width the island may take, in percent (0: no limit)</label>
+      <default>20</default>
     </entry>
     <entry name="showElapsed" type="Bool">
       <label>Show how long a session has been waiting</label>

@@ -3,12 +3,14 @@
  * of the split in a tab's header (no labels), the map an opened tab shows above
  * its sessions (labelled; a click opens a pane, a drag picks it up to move it),
  * and the drop map while a session is dragged (one half of a pane lit: where the
- * dragged session will go).
+ * dragged session will go). Given the tab's kitty tree (`tree`), its dividers can
+ * be dragged to resize the panes in the deck.
  */
 import QtQuick
 import QtQuick.Layouts
 import org.kde.plasma.components as PlasmaComponents3
 import org.kde.kirigami as Kirigami
+import "logic.js" as Logic
 
 Item {
     id: map
@@ -29,6 +31,17 @@ Item {
     property int litWindow: -1
     /// The pane under the pointer (a window id), or -1.
     property int hoveredWindow: -1
+    /// The tab's kitty splits tree (Logic.fromKittyTree): the panes are drawn from it,
+    /// and its dividers can be dragged. Null: `panes` as given.
+    property var tree: null
+    /// Shares being dragged, until kitty reports the new layout: "a:b" -> share.
+    property var dragShares: ({})
+    readonly property var shownTree: tree ? Logic.withShares(tree, dragShares) : null
+    readonly property var shownPanes: shownTree ? Logic.layoutTree(shownTree, 0, 0, 1, 1, [], true) : panes
+    readonly property var splits: shownTree && dnd !== null ? Logic.dividers(shownTree, 0, 0, 1, 1) : []
+    // kitty's new layout arrived: what it says replaces what was dragged.
+    onTreeChanged: if (!resizing) dragShares = ({})
+    property bool resizing: false
 
     function sessionFor(window) {
         return deckRoot.sessions.find(s => s.kitty_window === window) || null
@@ -38,7 +51,7 @@ Item {
     }
 
     Repeater {
-        model: map.panes
+        model: map.shownPanes
         delegate: Rectangle {
             id: tile
             required property var modelData
@@ -155,6 +168,83 @@ Item {
                     elide: Text.ElideRight
                     text: map.nameOf(map.dragged)
                     font.bold: true
+                    color: Kirigami.Theme.highlightedTextColor
+                }
+            }
+        }
+    }
+
+    // The dividers: drag one to resize the panes on each side of it, in the deck too.
+    // Keyed by count, not the array: the array is rebuilt on every step of a drag,
+    // and a delegate rebuilt under the pointer would drop the drag after one step.
+    Repeater {
+        model: map.splits.length
+        delegate: MouseArea {
+            id: handle
+            required property int index
+            readonly property var modelData: map.splits[index] || { a: -1, b: -1, h: true, x: 0, y: 0, w: 0, hh: 0, at: 0, share: 0.5 }
+            readonly property bool across: modelData.h  // side by side: a vertical divider
+            readonly property real grip: Kirigami.Units.smallSpacing * 2 + 2
+            readonly property string key: modelData.a + ":" + modelData.b
+
+            z: 10
+            x: across ? modelData.at * map.width - grip / 2 : modelData.x * map.width
+            y: across ? modelData.y * map.height : modelData.at * map.height - grip / 2
+            width: across ? grip : modelData.w * map.width
+            height: across ? modelData.hh * map.height : grip
+            hoverEnabled: true
+            preventStealing: true
+            cursorShape: across ? Qt.SplitHCursor : Qt.SplitVCursor
+
+            function shareAt(mouse) {
+                const p = mapToItem(map, mouse.x, mouse.y)
+                const v = across ? (p.x / map.width - modelData.x) / modelData.w
+                                 : (p.y / map.height - modelData.y) / modelData.hh
+                return Math.min(0.95, Math.max(0.05, v))
+            }
+            function setShare(v) {
+                const d = Object.assign({}, map.dragShares)
+                d[key] = v
+                map.dragShares = d
+            }
+            onPressed: mouse => { map.resizing = true; setShare(shareAt(mouse)) }
+            onPositionChanged: mouse => { if (pressed) setShare(shareAt(mouse)) }
+            onReleased: mouse => {
+                const v = shareAt(mouse)
+                setShare(v)
+                map.resizing = false
+                map.deckRoot.resizeSplit(modelData.a, modelData.b, v)
+            }
+            onCanceled: {
+                map.resizing = false
+                const d = Object.assign({}, map.dragShares)
+                delete d[key]
+                map.dragShares = d
+            }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: handle.across ? 2 : parent.width - 6
+                height: handle.across ? parent.height - 6 : 2
+                radius: 1
+                color: Kirigami.Theme.highlightColor
+                opacity: handle.pressed ? 1 : handle.containsMouse ? 0.7 : 0
+                Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+            }
+            // The shares while dragging, as the deck will have them.
+            Rectangle {
+                visible: handle.pressed
+                anchors.centerIn: parent
+                width: shareLabel.implicitWidth + Kirigami.Units.smallSpacing * 2
+                height: shareLabel.implicitHeight + 2
+                radius: height / 2
+                color: Kirigami.Theme.highlightColor
+                PlasmaComponents3.Label {
+                    id: shareLabel
+                    anchors.centerIn: parent
+                    readonly property real v: map.dragShares[handle.key] !== undefined ? map.dragShares[handle.key] : handle.modelData.share
+                    text: Math.round(v * 100) + "% " + (handle.across ? "│" : "─") + " " + Math.round((1 - v) * 100) + "%"
+                    font: Kirigami.Theme.smallFont
                     color: Kirigami.Theme.highlightedTextColor
                 }
             }

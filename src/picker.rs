@@ -27,7 +27,10 @@ const GREY: Color = Color::Rgb(0x7a, 0x6a, 0x6c);
 #[derive(Clone, Debug)]
 enum Entry {
     Here(String),
-    Restore(usize, String),
+    /// A closed workspace: its place in the history, when it closed, its projects.
+    Restore { index: usize, closed_at: u64, names: Vec<String> },
+    /// Opens the list of every closed workspace kept (`n` of them).
+    History(usize),
     Project { path: String, name: String, recent: bool },
     Typed(String),
 }
@@ -36,7 +39,8 @@ impl Entry {
     fn key(&self) -> String {
         match self {
             Entry::Here(p) => p.clone(),
-            Entry::Restore(_, names) => format!("restore {names}"),
+            Entry::Restore { names, .. } => format!("restore {}", names.join(", ")),
+            Entry::History(_) => "recent workspaces history".into(),
             Entry::Project { path, .. } => path.clone(),
             Entry::Typed(p) => p.clone(),
         }
@@ -149,43 +153,68 @@ fn short(path: &str) -> String {
     }
 }
 
+/// How long ago a unix time was, roughly ("just now", "5 min ago", "3 h ago", "2 days ago").
+pub fn ago(t: u64) -> String {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    ago_at(now, t)
+}
+
+fn ago_at(now: u64, t: u64) -> String {
+    let s = now.saturating_sub(t);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
 /// What the user picked.
 pub enum Picked {
     Project(String),
-    Restore,
+    /// A closed workspace, by its place in the history.
+    Restore(usize),
     Cancel,
 }
 
 pub fn pick() -> Result<Picked> {
     let cfg = Config::load();
-    let saved = daemon::load_workspace();
-    // Restoring only makes sense into an empty deck.
-    let deck_has_sessions = proto::call(&Request::State, Duration::from_millis(500))
-        .ok()
-        .and_then(|v| v["sessions"].as_array().map(|a| !a.is_empty()))
-        .unwrap_or(false);
-    let mut all: Vec<Entry> = vec![];
-    // The folder this picker was opened from (F4/Shift+F5 keep the pane's folder) comes first.
+    let history = daemon::load_history();
+    // Every closed workspace kept, for the history list.
+    let closed: Vec<Entry> = history
+        .iter()
+        .enumerate()
+        .map(|(index, w)| Entry::Restore { index, closed_at: w.closed_at, names: w.sessions.iter().map(|s| s.project.clone()).collect() })
+        .collect();
+    let mut main: Vec<Entry> = vec![];
+    // On top, even in a deck that already has sessions (a project picked by mistake
+    // must not cost the last layout): the last workspace, then all the recent ones.
+    // Restoring skips what is already open.
+    if let Some(last) = closed.first() {
+        main.push(last.clone());
+        main.push(Entry::History(closed.len()));
+    }
+    // Then the folder this picker was opened from (F4/Shift+F5 keep the pane's folder).
     let here = std::env::current_dir().ok().map(|d| d.display().to_string()).filter(|d| Path::new(d) != paths::home());
     if let Some(h) = &here {
-        all.push(Entry::Here(h.clone()));
-    }
-    if !saved.is_empty() && !deck_has_sessions {
-        let names: Vec<String> = saved.iter().map(|s| s.project.clone()).collect();
-        all.push(Entry::Restore(saved.len(), names.join(", ")));
+        main.push(Entry::Here(h.clone()));
     }
     for (p, recent) in projects(&cfg) {
         if here.as_deref() == Some(p.as_str()) {
             continue;
         }
         let name = crate::state::project_name(&p);
-        all.push(Entry::Project { path: p, name, recent });
+        main.push(Entry::Project { path: p, name, recent });
     }
+    // Showing the history list instead of the main one.
+    let mut in_history = false;
 
     let mut query = String::new();
     let mut state = ListState::default().with_selected(Some(0));
     let mut terminal = ratatui::init();
     let result = loop {
+        let all = if in_history { &closed } else { &main };
         let mut shown: Vec<(i64, usize, Entry)> = all
             .iter()
             .enumerate()
@@ -202,7 +231,7 @@ pub fn pick() -> Result<Picked> {
         }
         let mut entries: Vec<Entry> = shown.into_iter().map(|(_, _, e)| e).collect();
         let typed = expand_tilde(query.trim());
-        if (query.starts_with('/') || query.starts_with('~')) && Path::new(&typed).is_dir() {
+        if !in_history && (query.starts_with('/') || query.starts_with('~')) && Path::new(&typed).is_dir() {
             entries.insert(0, Entry::Typed(typed));
         }
         let sel = state.selected().unwrap_or(0).min(entries.len().saturating_sub(1));
@@ -214,7 +243,7 @@ pub fn pick() -> Result<Picked> {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Line::from(vec![Span::styled(" ✻ claude-deck ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled("· new session ", Style::default().fg(MUTED))]));
+                .title(Line::from(vec![Span::styled(" ✻ claude-deck ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(if in_history { "· recent workspaces " } else { "· new session " }, Style::default().fg(MUTED))]));
             let inner = block.inner(area);
             f.render_widget(block, area);
             let [search, list, help] = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
@@ -236,10 +265,20 @@ pub fn pick() -> Result<Picked> {
                         Span::styled(format!("{}  ", short(p)), Style::default().fg(MUTED)),
                         Span::styled("same folder", Style::default().fg(GREEN)),
                     ])),
-                    Entry::Restore(n, names) => ListItem::new(Line::from(vec![
+                    Entry::Restore { index: 0, closed_at, names } if !in_history => ListItem::new(Line::from(vec![
                         Span::styled(" ↻ ", Style::default().fg(YELLOW)),
-                        Span::styled(format!("Restore last workspace ({n})"), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("  {names}"), Style::default().fg(MUTED)),
+                        Span::styled(format!("Restore last workspace ({})", names.len()), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("  {} · {}", ago(*closed_at), names.join(", ")), Style::default().fg(MUTED)),
+                    ])),
+                    Entry::History(n) => ListItem::new(Line::from(vec![
+                        Span::styled(" ☰ ", Style::default().fg(YELLOW)),
+                        Span::styled("Recent workspaces", Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("  the last {n} closed, to restore any of them  →"), Style::default().fg(MUTED)),
+                    ])),
+                    Entry::Restore { closed_at, names, .. } => ListItem::new(Line::from(vec![
+                        Span::styled(" ↻ ", Style::default().fg(YELLOW)),
+                        Span::styled(format!("{:<14}", ago(*closed_at)), Style::default().fg(YELLOW)),
+                        Span::styled(format!("({}) {}", names.len(), names.join(", ")), Style::default().fg(MUTED)),
                     ])),
                     Entry::Project { path, name, recent } => ListItem::new(Line::from(vec![
                         Span::styled(if *recent { " ● " } else { "   " }, Style::default().fg(ACCENT)),
@@ -260,11 +299,11 @@ pub fn pick() -> Result<Picked> {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" enter", Style::default().fg(ACCENT)),
-                    Span::styled(" start  ", Style::default().fg(MUTED)),
+                    Span::styled(if in_history { " restore  " } else { " start  " }, Style::default().fg(MUTED)),
                     Span::styled("↑↓", Style::default().fg(ACCENT)),
                     Span::styled(" move  ", Style::default().fg(MUTED)),
                     Span::styled("esc", Style::default().fg(ACCENT)),
-                    Span::styled(" cancel", Style::default().fg(MUTED)),
+                    Span::styled(if in_history { " back" } else { " cancel" }, Style::default().fg(MUTED)),
                 ])),
                 help,
             );
@@ -276,10 +315,26 @@ pub fn pick() -> Result<Picked> {
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
+            // Out of the history list, back to the main one.
+            KeyCode::Esc | KeyCode::Left if in_history => {
+                in_history = false;
+                query.clear();
+                state.select(Some(1));
+            }
             KeyCode::Esc => break Picked::Cancel,
+            KeyCode::Right if matches!(state.selected().and_then(|i| entries.get(i)), Some(Entry::History(_))) => {
+                in_history = true;
+                query.clear();
+                state.select(Some(0));
+            }
             KeyCode::Char('c') if ctrl => break Picked::Cancel,
             KeyCode::Enter => match state.selected().and_then(|i| entries.get(i)) {
-                Some(Entry::Restore(..)) => break Picked::Restore,
+                Some(Entry::Restore { index, .. }) => break Picked::Restore(*index),
+                Some(Entry::History(_)) => {
+                    in_history = true;
+                    query.clear();
+                    state.select(Some(0));
+                }
                 Some(Entry::Project { path, .. }) => break Picked::Project(path.clone()),
                 Some(Entry::Typed(p)) | Some(Entry::Here(p)) => break Picked::Project(p.clone()),
                 None => {}
@@ -478,6 +533,15 @@ mod tests {
         assert_eq!(status_color("background", false), PURPLE);
         assert_eq!(status_color("exited", true), GREY);
         assert_eq!(status_color("???", true), GREY);
+    }
+
+    #[test]
+    fn ago_reads_like_a_person() {
+        assert_eq!(ago_at(1000, 990), "just now");
+        assert_eq!(ago_at(10_000, 10_000 - 300), "5 min ago");
+        assert_eq!(ago_at(100_000, 100_000 - 7300), "2 h ago");
+        assert_eq!(ago_at(1_000_000, 1_000_000 - 90_000), "yesterday");
+        assert_eq!(ago_at(1_000_000, 1_000_000 - 3 * 86_400), "3 days ago");
     }
 
     #[test]

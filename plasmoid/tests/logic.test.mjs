@@ -74,11 +74,48 @@ test("shellQuote survives the shell", () => {
     assert.equal(L.shellQuote(42), "'42'")
 })
 
-test("islandMode collapses sessions, then tabs", () => {
-    assert.equal(L.islandMode(5, 5, 5), "sessions")
-    assert.equal(L.islandMode(6, 2, 5), "tabs")
-    assert.equal(L.islandMode(9, 6, 5), "counts")
-    assert.equal(L.islandMode(0, 0, 5), "sessions")
+test("island geometry", () => {
+    assert.equal(L.lightSize(1), 6, "never smaller than 6")
+    assert.equal(L.lightSize(2), 7)
+    assert.equal(L.iconWidth(2), 39, "body 24 + gap 6 + light 7 + 2")
+    assert.equal(L.lightSlot(2), 11)
+    assert.equal(L.lightsWidth(2, 6, 3), 32 + 4 + 66 + 12, "critter, gap, lights, two tab gaps")
+    assert.equal(L.lightsWidth(2, 1, 1), 32 + 4 + 11, "one tab: no tab gap")
+})
+
+test("islandMode by count alone without a budget", () => {
+    const sessions = n => Array.from({ length: n }, (_, i) => s("s" + i, "working"))
+    const groups = n => Array.from({ length: n }, (_, i) => ({ key: "t" + i }))
+    const mode = (n, g, cap) => L.islandMode({ sessions: sessions(n), groups: groups(g), px: 2, cap, budget: 0 })
+    assert.equal(mode(5, 5, 5), "sessions")
+    assert.equal(mode(6, 2, 5), "tabs")
+    assert.equal(mode(9, 6, 5), "counts")
+    assert.equal(mode(0, 0, 5), "sessions")
+})
+
+test("islandMode takes the richest layout that fits the budget", () => {
+    // Six sessions in three tabs at px 2, one waiting on you unseen.
+    const sessions = [
+        s("a", "your_turn", { seen: false }), s("b", "working"),
+        s("c", "working"), s("d", "working"),
+        s("e", "exited"), s("f", "needs_you"),
+    ]
+    const groups = [{ key: "t1" }, { key: "t2" }, { key: "t3" }]
+    const mode = (budget, extra = {}) => L.islandMode({ sessions, groups, px: 2, cap: 20, budget, chrome: 40, timeWidth: 24, ...extra })
+    // Widths with the 40 of chrome: sessions 6*45+24 = 334, lean 6*43 = 298,
+    // tabs 3*43 = 169, lights 114+4 = 158.
+    assert.equal(mode(400), "sessions")
+    assert.equal(mode(334), "sessions", "exactly fits")
+    assert.equal(mode(320), "sessions-lean", "no room for the wait time")
+    assert.equal(mode(320, { timeWidth: 0 }), "sessions", "wait times off")
+    assert.equal(mode(200), "tabs")
+    assert.equal(mode(160), "lights")
+    assert.equal(mode(100), "counts", "counts always fit")
+    assert.equal(mode(400, { cap: 5 }), "tabs", "the cap holds even with room to spare")
+    assert.equal(mode(400, { cap: 2 }), "lights", "the cap counts critters; lights have one")
+    // A wait already seen needs no room.
+    const seen = sessions.map(x => ({ ...x, seen: true }))
+    assert.equal(L.islandMode({ sessions: seen, groups, px: 2, cap: 20, budget: 320, chrome: 40, timeWidth: 24 }), "sessions")
 })
 
 test("deckMood sums up the deck for the header critter", () => {
@@ -209,7 +246,38 @@ test("treeFromPanes gives up on a pinwheel; panesWithout then leaves a hole", ()
 test("fromKittyTree drops empty halves and odd biases", () => {
     assert.equal(L.fromKittyTree({ h: true, bias: 0.5, one: 4, two: null }), 4)
     assert.deepEqual(plain(L.fromKittyTree({ h: false, bias: 7, one: 1, two: 2 })),
-        { h: false, parts: [{ size: 0.5, node: 1 }, { size: 0.5, node: 2 }] })
+        { h: false, parts: [{ size: 0.5, node: 1 }, { size: 0.5, node: 2 }], a: 1, b: 2 })
+})
+
+test("a tiny pane is drawn big enough to see, and its divider can be dragged", () => {
+    // Pane 1 has 3% of the width in kitty; 2 and 3 share the rest, stacked.
+    const kitty = { h: true, bias: 0.03, one: 1, two: { h: false, bias: 0.5, one: 2, two: 3 } }
+    const tree = L.fromKittyTree(kitty)
+    const drawn = L.layoutTree(tree, 0, 0, 1, 1, [], true)
+    const w1 = drawn.find(p => p.window === 1).w
+    assert.ok(w1 >= 0.1 && w1 < 0.2, "drawn at about MIN_SHARE: " + w1)
+    assert.equal(L.layoutTree(tree, 0, 0, 1, 1).find(p => p.window === 1).w, 0.03, "unfloored: as kitty has it")
+    const ds = plain(L.dividers(tree, 0, 0, 1, 1))
+    assert.equal(ds.length, 2)
+    assert.deepEqual([ds[0].a, ds[0].b, ds[0].h, ds[0].share], [1, 2, true, 0.03])
+    assert.ok(Math.abs(ds[0].at - w1) < 1e-9, "the divider sits where pane 1 ends on the map")
+    assert.deepEqual([ds[1].a, ds[1].b, ds[1].h], [2, 3, false])
+    // Being dragged: drawn where the pointer puts it, unfloored.
+    const dragged = L.withShares(tree, { "1:2": 0.05 })
+    assert.equal(L.layoutTree(dragged, 0, 0, 1, 1, [], true).find(p => p.window === 1).w, 0.05)
+    // Two columns side by side get room for two panes each.
+    const wide = L.fromKittyTree({ h: true, bias: 0.02, one: { h: true, bias: 0.5, one: 1, two: 2 }, two: 3 })
+    const ww = L.layoutTree(wide, 0, 0, 1, 1, [], true)
+    assert.ok(ww.find(p => p.window === 1).w >= 0.1)
+})
+
+test("drawnPanes: kitty's tree when it matches, else the panes as they are", () => {
+    const panes = [{ window: 1, x: 0, y: 0, w: 0.02, h: 1 }, { window: 2, x: 0.02, y: 0, w: 0.98, h: 1 }]
+    const group = { tab: 5, sessions: [] }
+    const drawn = L.drawnPanes(group, { 5: { panes, tree: { h: true, bias: 0.02, one: 1, two: 2 } } })
+    assert.ok(drawn[0].w > 0.1)
+    const rebuilt = L.drawnPanes(group, { 5: { panes } })
+    assert.ok(rebuilt[0].w > 0.1, "no tree: rebuilt from the panes, floored too")
 })
 
 test("tabAspect: kitty's when known", () => {
@@ -224,6 +292,17 @@ test("span reads like the status line", () => {
     assert.equal(L.span((2 * 3600 + 10 * 60) * 1e3), "2h 10m")
     assert.equal(L.span((2 * 86400 + 3 * 3600 + 59) * 1e3), "2d 3h")
     assert.equal(L.span(-5), "<1m")
+})
+
+test("usageLines spells the meters out for a tooltip", () => {
+    const now = 1_000_000_000_000
+    assert.deepEqual(L.usageLines([]), [])
+    assert.deepEqual(plain(L.usageLines(L.usageMeters({
+        five_hour: { used: 23.4, resets_at: now / 1000 + 7800 },
+        seven_day: { used: 100, resets_at: now / 1000 + 90000 },
+    }, now))), ["5-hour: 77% left, resets in 2h 10m", "Weekly: used up, resets in 1d 1h"])
+    assert.deepEqual(plain(L.usageLines(L.usageMeters({ seven_day: { used: 10, resets_at: now / 1000 - 1 } }, now))),
+        ["5-hour: not known yet", "Weekly: 100% left"])
 })
 
 test("usageMeters shows what is left of each limit", () => {

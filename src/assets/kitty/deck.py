@@ -84,6 +84,111 @@ def _split_tree(node, main_of):
     return main_of.get(node)
 
 
+def _main_of(boss, tab):
+    """The tab's layout group ids -> the window id shown in each."""
+    out = {}
+    for g in tab.windows.iter_all_layoutable_groups():
+        w = boss.window_id_map.get(g.main_window_id)
+        if w is not None:
+            out[g.id] = w.id
+    return out
+
+
+def _tab_tree(boss, tab):
+    """The tab's splits tree with window ids at the leaves, or None (not splits)."""
+    if tab.current_layout.name != 'splits':
+        return None
+    try:
+        return _split_tree(tab.current_layout.pairs_root, _main_of(boss, tab))
+    except Exception:
+        return None
+
+
+def _arrange(boss, tree) -> str:
+    """Rebuild a tab's splits from a saved tree (window ids at the leaves): the
+    windows must all be in one tab already. Leaves that aren't there drop out and
+    their sibling takes the room."""
+    from kitty.layout.splits import Pair
+
+    def leaves(t):
+        if isinstance(t, dict):
+            return leaves(t.get('one')) + leaves(t.get('two'))
+        return [t] if isinstance(t, int) else []
+
+    present = [boss.window_id_map.get(i) for i in leaves(tree)]
+    present = [w for w in present if w is not None]
+    if len(present) < 2:
+        return 'ok'
+    tab = present[0].tabref()
+    if tab is None or any(w.tabref() is not tab for w in present):
+        return 'missing'
+    group_of = {wid: gid for gid, wid in _main_of(boss, tab).items()}
+
+    def build(t):
+        if isinstance(t, dict):
+            one, two = build(t.get('one')), build(t.get('two'))
+            if one is None or two is None:
+                return one if two is None else two
+            p = Pair(horizontal=bool(t.get('h', True)))
+            p.one, p.two = one, two
+            b = float(t.get('bias', 0.5))
+            p.bias = min(0.95, max(0.05, b))
+            return p
+        return group_of.get(t) if isinstance(t, int) else None
+
+    root = build(tree)
+    if not isinstance(root, Pair):
+        return 'ok'
+
+    def covered(n):
+        return covered(n.one) | covered(n.two) if isinstance(n, Pair) else {n}
+
+    # A pane of the tab missing from the tree would vanish from the layout.
+    if covered(root) != set(group_of.values()):
+        return 'mismatch'
+    tab.goto_layout('splits')
+    layout = tab.current_layout
+    if layout.name != 'splits':
+        return 'no splits layout'
+    layout.pairs_root = root
+    tab.relayout()
+    return 'ok'
+
+
+def _resize(boss, a: int, b: int, bias: float) -> str:
+    """Give the split between pane a (in its first part) and pane b (in its second)
+    the share `bias` for its first part."""
+    from kitty.layout.splits import Pair
+
+    wa, wb = boss.window_id_map.get(a), boss.window_id_map.get(b)
+    if wa is None or wb is None:
+        return 'missing'
+    tab = wa.tabref()
+    if tab is None or wb.tabref() is not tab or tab.current_layout.name != 'splits':
+        return 'missing'
+    group_of = {wid: gid for gid, wid in _main_of(boss, tab).items()}
+    ga, gb = group_of.get(a), group_of.get(b)
+
+    def holds(n, g):
+        if isinstance(n, Pair):
+            return holds(n.one, g) or holds(n.two, g)
+        return n == g
+
+    node = tab.current_layout.pairs_root
+    while isinstance(node, Pair):
+        if holds(node.one, ga) and holds(node.two, gb):
+            node.bias = min(0.95, max(0.05, bias))
+            tab.relayout()
+            return 'ok'
+        if holds(node.one, ga) and holds(node.one, gb):
+            node = node.one
+        elif holds(node.two, ga) and holds(node.two, gb):
+            node = node.two
+        else:
+            break
+    return 'missing'
+
+
 @result_handler(no_ui=True)
 def handle_result(args: list[str], answer, target_window_id: int, boss):
     cmd, rest = (args[1], args[2:]) if len(args) > 1 else ('', [])
@@ -276,12 +381,30 @@ def handle_result(args: list[str], answer, target_window_id: int, boss):
         return 'ok'
 
     if cmd == 'layout':
-        # The tab id that holds each window, so the daemon can save the workspace.
-        out = {}
+        # The tab id that holds each window, and each tab's splits, so the daemon can
+        # save the workspace as it is laid out.
+        out, trees = {}, {}
         for tm in boss.all_tab_managers:
             for t in tm:
                 for w in t:
                     out[str(w.id)] = {'tab': t.id, 'os_window': tm.os_window_id, 'layout': t.current_layout.name}
-        return json.dumps(out)
+                tree = _tab_tree(boss, t)
+                if isinstance(tree, dict):
+                    trees[str(t.id)] = tree
+        return json.dumps({'windows': out, 'trees': trees})
+
+    if cmd == 'arrange':
+        # arrange <tree json>: lay a tab out as saved.
+        try:
+            return _arrange(boss, json.loads(rest[0]))
+        except Exception as e:
+            return f'error: {e}'
+
+    if cmd == 'resize':
+        # resize <window a> <window b> <bias>: move the divider between a and b.
+        try:
+            return _resize(boss, int(rest[0]), int(rest[1]), float(rest[2]))
+        except Exception as e:
+            return f'error: {e}'
 
     return 'unknown'

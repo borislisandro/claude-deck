@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,11 @@ pub struct SavedSession {
     pub project: String,
     /// Panes that shared a kitty tab share this number.
     pub group: u64,
+    /// On a tab's first pane: how the tab was split, as kitty's splits tree
+    /// ({h, bias, one, two}) with, at the leaves, each pane's place among the
+    /// tab's saved panes (0 for this one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Value>,
 }
 
 pub fn load_workspace() -> Vec<SavedSession> {
@@ -57,6 +62,59 @@ pub fn load_workspace() -> Vec<SavedSession> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// How many closed workspaces are kept.
+pub const HISTORY_LEN: usize = 10;
+
+/// A workspace an earlier deck closed with.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ClosedWorkspace {
+    /// When it was last saved (unix seconds): when that deck closed.
+    pub closed_at: u64,
+    pub sessions: Vec<SavedSession>,
+}
+
+/// The closed workspaces, newest first.
+pub fn load_history() -> Vec<ClosedWorkspace> {
+    std::fs::read_to_string(paths::workspace_history_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// A starting deck files the workspace the last one closed with into the history,
+/// before its first session overwrites it. Picking a project instead of restoring
+/// then loses nothing: the picker keeps offering the last few workspaces.
+fn archive_workspace() {
+    let saved = load_workspace();
+    let closed_at = std::fs::metadata(paths::workspace_file())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let history = push_history(load_history(), ClosedWorkspace { closed_at, sessions: saved });
+    if let Ok(body) = serde_json::to_string_pretty(&history) {
+        let _ = write_atomic(&paths::workspace_history_file(), body.as_bytes());
+    }
+}
+
+/// The history with `ws` in front. A workspace of the same conversations as one
+/// already kept (restored, then closed again) replaces it instead of adding a copy.
+pub fn push_history(mut history: Vec<ClosedWorkspace>, ws: ClosedWorkspace) -> Vec<ClosedWorkspace> {
+    if ws.sessions.is_empty() {
+        return history;
+    }
+    let ident = |w: &ClosedWorkspace| {
+        let mut v: Vec<(String, Option<String>)> = w.sessions.iter().map(|s| (s.cwd.clone(), s.claude_session_id.clone())).collect();
+        v.sort();
+        v
+    };
+    let id = ident(&ws);
+    history.retain(|h| ident(h) != id);
+    history.insert(0, ws);
+    history.truncate(HISTORY_LEN);
+    history
 }
 
 /// The `--settings` file every deck session runs with: `<exe> hook` on every event.
@@ -215,7 +273,9 @@ pub async fn run(cwd: Option<PathBuf>, demo: bool, adopt_kitty: Option<u32>) -> 
         supervise("model", sh.clone(), model_loop);
         supervise("focus", sh.clone(), focus_loop);
         supervise("background", sh.clone(), background_loop);
+        supervise("layout", sh.clone(), layout_loop);
     } else {
+        archive_workspace();
         let start_dir = cwd.clone().unwrap_or_else(paths::home);
         let exe = paths::self_exe().display().to_string();
         // From a project folder the first pane is a session there; from the desktop
@@ -239,6 +299,7 @@ pub async fn run(cwd: Option<PathBuf>, demo: bool, adopt_kitty: Option<u32>) -> 
         supervise("model", sh.clone(), model_loop);
         supervise("focus", sh.clone(), focus_loop);
         supervise("background", sh.clone(), background_loop);
+        supervise("layout", sh.clone(), layout_loop);
     }
     supervise("reminder", sh.clone(), reminder_loop);
     supervise("usage", sh.clone(), usage_loop);
@@ -733,6 +794,17 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             spawn_tab_refresh(sh);
             Ok(json!({ "ok": true }))
         }
+        Request::Resize { a, b, bias } => {
+            if !(0.0..=1.0).contains(&bias) {
+                anyhow::bail!("the share must be between 0 and 1");
+            }
+            let out = kitty::kitten(&["resize", &a.to_string(), &b.to_string(), &format!("{bias:.4}")]).await?;
+            if out.trim() != "ok" {
+                anyhow::bail!("kitty could not resize: {}", out.trim());
+            }
+            spawn_tab_refresh(sh);
+            Ok(json!({ "ok": true }))
+        }
         Request::Panes => {
             if sh.demo {
                 return Ok(json!({ "ok": true, "tabs": [] }));
@@ -809,9 +881,16 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             }
             Ok(json!({ "ok": true, "waiting": n }))
         }
-        Request::Restore => restore(sh).await,
+        Request::Restore { index } => restore(sh, index).await,
         Request::Quit => {
+            // The latest splits, resized since kitty last said.
+            if !sh.demo {
+                let _ = tokio::time::timeout(Duration::from_secs(2), refresh_tabs(sh)).await;
+            }
             save_workspace(sh);
+            if !sh.demo {
+                archive_workspace();
+            }
             sh.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(pid) = *sh.kitty_pid.locked() {
                 unsafe { libc::kill(pid as i32, libc::SIGTERM) };
@@ -834,13 +913,12 @@ async fn close_window(win: u64, status: Status) -> Result<Value> {
     Ok(json!({ "ok": true }))
 }
 
-/// Reopen the saved workspace: each saved tab again, its panes split side by side,
-/// each resuming its Claude conversation.
-async fn restore(sh: &Sh) -> Result<Value> {
-    let saved = load_workspace();
-    if saved.is_empty() {
+/// Reopen a closed workspace (`index` 0: the one the last deck closed with): each
+/// saved tab again, its panes split as they were, each resuming its Claude conversation.
+async fn restore(sh: &Sh, index: usize) -> Result<Value> {
+    let Some(saved) = load_history().into_iter().nth(index).map(|w| w.sessions) else {
         return Ok(json!({ "ok": false, "reason": "no saved workspace" }));
-    }
+    };
     let saved = {
         let st = sh.store.locked();
         still_closed(&saved, &st.sessions)
@@ -849,25 +927,75 @@ async fn restore(sh: &Sh) -> Result<Value> {
         return Ok(json!({ "ok": false, "reason": "the saved workspace is already open" }));
     }
     let exe = paths::self_exe().display().to_string();
-    let mut last_group: Option<u64> = None;
-    let mut last_win: Option<u64> = None;
     let mut opened = 0;
-    for s in &saved {
-        let mut cmd = vec![exe.clone(), "run-session".into()];
-        if let Some(id) = &s.claude_session_id {
-            cmd.extend(["--resume".into(), id.clone()]);
-        }
-        let placement = if last_group == Some(s.group) { Placement::Vsplit } else { Placement::Tab };
-        match kitty::launch(placement, &s.cwd, &cmd, last_win).await {
-            Ok(w) => {
-                last_win = Some(w);
-                last_group = Some(s.group);
-                opened += 1;
+    for tab in saved_tabs(&saved) {
+        // Every pane of the tab first (side by side), then the tab is split as saved.
+        let mut wins: Vec<Option<u64>> = Vec::with_capacity(tab.len());
+        let mut last_win: Option<u64> = None;
+        for s in &tab {
+            let mut cmd = vec![exe.clone(), "run-session".into()];
+            if let Some(id) = &s.claude_session_id {
+                cmd.extend(["--resume".into(), id.clone()]);
             }
-            Err(e) => eprintln!("restore {}: {e:#}", s.cwd),
+            let placement = if last_win.is_some() { Placement::Vsplit } else { Placement::Tab };
+            match kitty::launch(placement, &s.cwd, &cmd, last_win).await {
+                Ok(w) => {
+                    last_win = Some(w);
+                    wins.push(Some(w));
+                    opened += 1;
+                }
+                Err(e) => {
+                    eprintln!("restore {}: {e:#}", s.cwd);
+                    wins.push(None);
+                }
+            }
+        }
+        if let Some(tree) = tab.first().and_then(|s| s.split.as_ref()).and_then(|t| tree_to_windows(t, &wins)) {
+            if let Err(e) = kitty::kitten(&["arrange", &tree.to_string()]).await {
+                eprintln!("restore: arranging a tab: {e:#}");
+            }
         }
     }
     Ok(json!({ "ok": true, "opened": opened }))
+}
+
+/// The saved panes by tab, in the order each tab first appears. The split tree
+/// was saved on a tab's first pane; it stays there.
+fn saved_tabs(saved: &[SavedSession]) -> Vec<Vec<SavedSession>> {
+    let mut tabs: Vec<Vec<SavedSession>> = vec![];
+    for s in saved {
+        match tabs.iter_mut().find(|t| t[0].group == s.group) {
+            Some(t) => t.push(s.clone()),
+            None => tabs.push(vec![s.clone()]),
+        }
+    }
+    tabs
+}
+
+/// Map a tree's leaves through `f`; a leaf mapped to None drops out and its sibling
+/// takes its place. None if nothing is left.
+fn map_tree(t: &Value, f: &dyn Fn(u64) -> Option<u64>) -> Option<Value> {
+    if let Some(leaf) = t.as_u64() {
+        return f(leaf).map(Value::from);
+    }
+    let one = t.get("one").and_then(|n| map_tree(n, f));
+    let two = t.get("two").and_then(|n| map_tree(n, f));
+    match (one, two) {
+        (Some(one), Some(two)) => Some(json!({
+            "h": t.get("h").and_then(Value::as_bool).unwrap_or(true),
+            "bias": t.get("bias").and_then(Value::as_f64).unwrap_or(0.5),
+            "one": one,
+            "two": two,
+        })),
+        (one, two) => one.or(two),
+    }
+}
+
+/// A saved tree (pane places at the leaves) with the restored windows at the
+/// leaves instead. None when there is nothing to split (fewer than two panes).
+fn tree_to_windows(tree: &Value, wins: &[Option<u64>]) -> Option<Value> {
+    let t = map_tree(tree, &|i| wins.get(i as usize).copied().flatten())?;
+    t.is_object().then_some(t)
 }
 
 /// The saved panes that aren't open right now. Restoring twice (Ctrl+Shift+R, the
@@ -892,38 +1020,137 @@ fn save_workspace(sh: &Sh) {
         return;
     }
     let layout = LAYOUT.locked().clone().unwrap_or_default();
+    let trees = TREES.locked().clone();
     let st = sh.store.locked();
-    let saved: Vec<SavedSession> = st
+    let mut saved: Vec<SavedSession> = st
         .sessions
         .iter()
         .filter(|s| s.status != Status::Exited)
         .map(|s| {
             // Panes in one kitty tab share their tab id; unknown panes get a tab of their own.
             let group = s.kitty_window.and_then(|w| layout.get(&w).copied()).unwrap_or(s.index as u64 + 10_000);
-            SavedSession { cwd: s.cwd.clone(), claude_session_id: s.claude_session_id.clone(), project: s.project.clone(), group }
+            SavedSession { cwd: s.cwd.clone(), claude_session_id: s.claude_session_id.clone(), project: s.project.clone(), group, split: None }
         })
         .collect();
+    let windows: Vec<Option<u64>> = st.sessions.iter().filter(|s| s.status != Status::Exited).map(|s| s.kitty_window).collect();
     drop(st);
+    attach_splits(&mut saved, &windows, &trees);
+    *SAVED_TREES.locked() = trees;
     if let Ok(body) = serde_json::to_string_pretty(&saved) {
         let _ = write_atomic(&paths::workspace_file(), body.as_bytes());
     }
 }
 
+/// Put each tab's split tree on its first saved pane, its leaves turned from kitty
+/// windows into places among the tab's saved panes. `windows[i]` is `saved[i]`'s pane.
+/// A tree with panes the workspace doesn't save (a plain shell) is left out: the
+/// tab then comes back side by side, as before trees were saved.
+pub fn attach_splits(saved: &mut [SavedSession], windows: &[Option<u64>], trees: &BTreeMap<u64, Value>) {
+    let tabs: Vec<u64> = {
+        let mut seen = vec![];
+        for s in saved.iter() {
+            if !seen.contains(&s.group) {
+                seen.push(s.group);
+            }
+        }
+        seen
+    };
+    for group in tabs {
+        let members: Vec<usize> = (0..saved.len()).filter(|&i| saved[i].group == group).collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let Some(tree) = trees.get(&group) else { continue };
+        let place: HashMap<u64, u64> = members
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| Some((windows.get(i).copied().flatten()?, k as u64)))
+            .collect();
+        let mut leaves = vec![];
+        tree_leaves(tree, &mut leaves);
+        if leaves.len() != members.len() || leaves.iter().any(|w| !place.contains_key(w)) {
+            continue;
+        }
+        saved[members[0]].split = map_tree(tree, &|w| place.get(&w).copied());
+    }
+}
+
+fn tree_leaves(t: &Value, out: &mut Vec<u64>) {
+    if let Some(leaf) = t.as_u64() {
+        out.push(leaf);
+    } else {
+        for k in ["one", "two"] {
+            if let Some(n) = t.get(k) {
+                tree_leaves(n, out);
+            }
+        }
+    }
+}
+
 /// kitty window id -> tab id, as last read from kitty.
 static LAYOUT: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+/// kitty tab id -> its splits tree (window ids at the leaves), as last read from kitty.
+static TREES: Mutex<BTreeMap<u64, Value>> = Mutex::new(BTreeMap::new());
 
-/// Ask kitty which tab every pane is in, and group the sessions accordingly.
+/// Ask kitty which tab every pane is in and how each tab is split, and group the
+/// sessions accordingly.
 async fn refresh_tabs(sh: &Sh) {
     let Ok(out) = kitty::kitten(&["layout"]).await else { return };
-    let Ok(v) = serde_json::from_str::<HashMap<String, Value>>(&out) else { return };
-    let map: HashMap<u64, u64> = v
-        .iter()
+    let Ok(v) = serde_json::from_str::<Value>(&out) else { return };
+    // {windows, trees}; an older kitten (before an upgrade restarts kitty) sends the windows alone.
+    let (windows, trees) = match v.get("windows") {
+        Some(w) => (w.clone(), v.get("trees").cloned().unwrap_or_default()),
+        None => (v, Value::Null),
+    };
+    let map: HashMap<u64, u64> = windows
+        .as_object()
+        .into_iter()
+        .flatten()
         .filter_map(|(w, info)| Some((w.parse().ok()?, info.get("tab")?.as_u64()?)))
+        .collect();
+    let trees: BTreeMap<u64, Value> = trees
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(t, tree)| Some((t.parse().ok()?, tree.clone())))
         .collect();
     let did = sh.store.locked().set_tabs(&map);
     *LAYOUT.locked() = Some(map);
+    *TREES.locked() = trees;
     if did {
         changed(sh, vec![]);
+    }
+}
+
+/// The trees the workspace file was last written with.
+static SAVED_TREES: Mutex<BTreeMap<u64, Value>> = Mutex::new(BTreeMap::new());
+
+/// The panes of every tab's tree, sorted: unchanged while splits are only resized.
+fn tree_panes(trees: &BTreeMap<u64, Value>) -> Vec<u64> {
+    let mut out = vec![];
+    for t in trees.values() {
+        tree_leaves(t, &mut out);
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Resizing a split in kitty tells the daemon nothing; look every so often, so the
+/// saved workspace keeps the sizes even when the deck is closed from kitty.
+async fn layout_loop(sh: Sh) {
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tick.tick().await;
+        if sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
+        refresh_tabs(&sh).await;
+        let (now, saved) = (TREES.locked().clone(), SAVED_TREES.locked().clone());
+        if now != saved && tree_panes(&now) == tree_panes(&saved) && !sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            // Only sizes or directions changed: panes opening or closing (perhaps the
+            // whole deck quitting) are saved by the sync loop, once that has settled.
+            save_workspace(&sh);
+        }
     }
 }
 
@@ -1917,10 +2144,10 @@ mod tests {
     #[test]
     fn restore_skips_what_is_already_open() {
         let saved = vec![
-            SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c-a".into()), project: "a".into(), group: 1 },
-            SavedSession { cwd: "/p/b".into(), claude_session_id: Some("c-b".into()), project: "b".into(), group: 1 },
-            SavedSession { cwd: "/p/c".into(), claude_session_id: None, project: "c".into(), group: 2 },
-            SavedSession { cwd: "/p/d".into(), claude_session_id: None, project: "d".into(), group: 3 },
+            SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c-a".into()), project: "a".into(), group: 1, split: None },
+            SavedSession { cwd: "/p/b".into(), claude_session_id: Some("c-b".into()), project: "b".into(), group: 1, split: None },
+            SavedSession { cwd: "/p/c".into(), claude_session_id: None, project: "c".into(), group: 2, split: None },
+            SavedSession { cwd: "/p/d".into(), claude_session_id: None, project: "d".into(), group: 3, split: None },
         ];
         let mut open_a = session("x", 1, None, Status::YourTurn, true);
         open_a.claude_session_id = Some("c-a".into());
@@ -2111,8 +2338,70 @@ mod tests {
     }
 
     #[test]
+    fn a_tabs_splits_are_saved_by_pane_place_and_restored_onto_new_windows() {
+        let pane = |cwd: &str, group| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group, split: None };
+        let mut saved = vec![pane("/a", 7), pane("/b", 8), pane("/c", 7), pane("/d", 7)];
+        let windows = vec![Some(11), Some(12), Some(13), Some(14)];
+        // Tab 7: /a on the left, /c over /d on the right.
+        let tree = json!({"h": true, "bias": 0.7, "one": 11, "two": {"h": false, "bias": 0.25, "one": 13, "two": 14}});
+        attach_splits(&mut saved, &windows, &BTreeMap::from([(7, tree)]));
+        let split = saved[0].split.clone().expect("the tab's first pane carries its split");
+        assert_eq!(split, json!({"h": true, "bias": 0.7, "one": 0, "two": {"h": false, "bias": 0.25, "one": 1, "two": 2}}));
+        assert!(saved[1].split.is_none() && saved[2].split.is_none());
+
+        // The file keeps it, and old files without it still load.
+        let text = serde_json::to_string(&saved).unwrap();
+        let back: Vec<SavedSession> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back[0].split, Some(split.clone()));
+        let old: Vec<SavedSession> = serde_json::from_str(r#"[{"cwd":"/a","claude_session_id":null,"project":"a","group":1}]"#).unwrap();
+        assert!(old[0].split.is_none());
+
+        // Restored: tabs in order of first appearance, the tree on the new windows.
+        let tabs = saved_tabs(&back);
+        assert_eq!(tabs.iter().map(|t| t.iter().map(|s| s.cwd.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            vec![vec!["/a", "/c", "/d"], vec!["/b"]]);
+        let t = tree_to_windows(&split, &[Some(21), Some(22), Some(23)]).unwrap();
+        assert_eq!(t, json!({"h": true, "bias": 0.7, "one": 21, "two": {"h": false, "bias": 0.25, "one": 22, "two": 23}}));
+        // A pane that failed to open: its sibling takes its place.
+        let t = tree_to_windows(&split, &[Some(21), None, Some(23)]).unwrap();
+        assert_eq!(t, json!({"h": true, "bias": 0.7, "one": 21, "two": 23}));
+        assert!(tree_to_windows(&split, &[Some(21), None, None]).is_none());
+    }
+
+    #[test]
+    fn a_split_with_an_unsaved_pane_is_not_saved() {
+        let pane = |cwd: &str| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group: 7, split: None };
+        let mut saved = vec![pane("/a"), pane("/b")];
+        // Window 99 is a plain shell, not a session.
+        let tree = json!({"h": true, "bias": 0.5, "one": 11, "two": {"h": false, "bias": 0.5, "one": 12, "two": 99}});
+        attach_splits(&mut saved, &[Some(11), Some(12)], &BTreeMap::from([(7, tree)]));
+        assert!(saved[0].split.is_none());
+    }
+
+    #[test]
+    fn closed_workspaces_keep_the_last_ten_without_copies() {
+        let ws = |t: u64, cwds: &[&str]| ClosedWorkspace {
+            closed_at: t,
+            sessions: cwds.iter().map(|c| SavedSession { cwd: (*c).into(), claude_session_id: Some(format!("id{c}")), project: (*c).into(), group: 1, split: None }).collect(),
+        };
+        let mut h = vec![];
+        for i in 0..12 {
+            h = push_history(h, ws(i, &[&format!("/p{i}")]));
+        }
+        assert_eq!(h.len(), HISTORY_LEN);
+        assert_eq!(h[0].closed_at, 11, "newest first");
+        // The same conversations again (restored, closed again): moved to the front, not copied.
+        h = push_history(h, ws(20, &["/p5"]));
+        assert_eq!(h.len(), HISTORY_LEN);
+        assert_eq!((h[0].closed_at, h.iter().filter(|w| w.sessions[0].cwd == "/p5").count()), (20, 1));
+        // An empty deck closing keeps what was there.
+        assert_eq!(push_history(h.clone(), ws(30, &[])).len(), HISTORY_LEN);
+        assert_eq!(push_history(h, ws(30, &[]))[0].closed_at, 20);
+    }
+
+    #[test]
     fn workspace_files_round_trip() {
-        let saved = vec![SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c".into()), project: "a".into(), group: 3 }];
+        let saved = vec![SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c".into()), project: "a".into(), group: 3, split: None }];
         let text = serde_json::to_string_pretty(&saved).unwrap();
         let back: Vec<SavedSession> = serde_json::from_str(&text).unwrap();
         assert_eq!((back[0].cwd.as_str(), back[0].group), ("/p/a", 3));

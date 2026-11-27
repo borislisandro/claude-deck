@@ -2,12 +2,14 @@
  * One session on the island: its critter (running / thinking / resting) with
  * the status light centered beside its body, plus the wait time once it's long.
  * Hover peeks at its pane and shows a card; click jumps to it.
+ * With "lightOnly" it's just the light, for an island short of room.
  */
 import QtQuick
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.components as PlasmaComponents3
 import org.kde.kirigami as Kirigami
+import "logic.js" as Logic
 
 PlasmaCore.ToolTipArea {
     id: item
@@ -25,19 +27,26 @@ PlasmaCore.ToolTipArea {
     /// Fades in on creation: set for a session new to the island, not for one that
     /// was there already (the island rebuilds every icon when the count changes).
     property bool fadeIn: false
+    /// Only the status light: no critter, badge or wait time.
+    property bool lightOnly: false
+    /// Whether the wait time may show (the island turns it off when short of room).
+    property bool allowTime: true
     readonly property int count: groupSessions.length
 
     readonly property string status: session.status
     readonly property bool seen: session.seen
     readonly property color tint: deckRoot.statusColor(status, seen)
     readonly property real waited: deckRoot.now - session.since
-    readonly property bool showTime: Plasmoid.configuration.showElapsed
+    readonly property bool showTime: Plasmoid.configuration.showElapsed && allowTime && !lightOnly
         && (status === "needs_you" || status === "your_turn") && !seen && waited >= 60000
     readonly property bool isFocused: deckRoot.focusedSid === session.sid
 
     /// The light sits clear of the critter: a gap of about three sprite pixels after its body.
-    readonly property real lightCenterX: critter.x + critter.bodyRight + item.px * 3 + light.size / 2
-    implicitWidth: lightCenterX + light.size / 2 + (showTime ? timeLabel.implicitWidth + 4 : 0) + 2
+    /// (Logic.iconWidth mirrors this, for the island's estimates.)
+    readonly property real lightCenterX: lightOnly ? Logic.lightSlot(px) / 2
+        : critter.x + critter.bodyRight + item.px * 3 + light.size / 2
+    implicitWidth: lightOnly ? Logic.lightSlot(px)
+        : lightCenterX + light.size / 2 + (showTime ? timeLabel.implicitWidth + 4 : 0) + 2
     implicitHeight: critter.height
 
     mainItem: HoverCard {
@@ -78,6 +87,7 @@ PlasmaCore.ToolTipArea {
 
     Critter {
         id: critter
+        visible: !item.lightOnly
         anchors.verticalCenter: parent.verticalCenter
         px: item.px
         mood: item.deckRoot.moodFor(item.status)
@@ -89,9 +99,10 @@ PlasmaCore.ToolTipArea {
     // The status light sits in the room to the critter's right, level with its body.
     StatusDot {
         id: light
-        size: Math.max(6, Math.round(item.px * 3.4))
+        size: Logic.lightSize(item.px)
         x: item.lightCenterX - width / 2
-        y: critter.y + critter.bodyCenterY - height / 2
+        // Alone, level with the deck critter's body beside it.
+        y: critter.y + (item.lightOnly ? critter.height / 2 : critter.bodyCenterY) - height / 2
         status: item.status
         seen: item.seen
         color: item.tint
@@ -101,28 +112,43 @@ PlasmaCore.ToolTipArea {
 
     // How many sessions this tab holds.
     Rectangle {
-        visible: item.count > 1
-        x: critter.x + critter.px * 6.5 - width / 2
-        y: critter.y + critter.height - height + 1
-        height: Math.max(9, item.px * 4.5)
-        width: Math.max(height, countLabel.implicitWidth + 4)
+        id: badge
+        visible: item.count > 1 && !item.lightOnly
+        // Whole pixels, so the ring and the digits it holds don't blur apart.
+        x: Math.round(critter.x + critter.px * 6.5 - width / 2)
+        y: Math.round(critter.y + critter.height - height + 1)
+        readonly property int baseSize: Math.max(9, Math.round(item.px * 4.5))
+        readonly property int inkW: Math.ceil(countInk.tightBoundingRect.width)
+        readonly property int inkH: Math.ceil(countInk.tightBoundingRect.height)
+        // The same odd/even as the digits, so they get as many pixels on each side.
+        height: baseSize + ((baseSize - inkH) & 1)
+        width: Math.max(height + ((height - inkW) & 1), inkW + 6)
         radius: height / 2
         color: Kirigami.Theme.backgroundColor
         border.width: 1
         border.color: item.tint
-        PlasmaComponents3.Label {
+        // Centered by the digits' own ink, not the font's line box: that leaves room
+        // for accents and descenders, and puts digits off-center in a small circle.
+        TextMetrics {
+            id: countInk
+            font: countLabel.font
+            text: countLabel.text
+        }
+        Text {
             id: countLabel
-            anchors.centerIn: parent
             text: item.count
-            font.pixelSize: Math.max(7, parent.height - 3)
+            font.family: Kirigami.Theme.defaultFont.family
+            font.pixelSize: Math.max(7, badge.baseSize - 4)
             font.weight: Font.Bold
             color: Kirigami.Theme.textColor
+            x: Math.round((badge.width - countInk.tightBoundingRect.width) / 2 - countInk.tightBoundingRect.x)
+            y: Math.round((badge.height - countInk.tightBoundingRect.height) / 2 - countInk.tightBoundingRect.y - baselineOffset)
         }
     }
 
     // A small "!" when the turn ended on an API error.
     Rectangle {
-        visible: !!item.session.error
+        visible: !!item.session.error && !item.lightOnly
         x: critter.x
         y: critter.y
         width: 8; height: 8; radius: 4
@@ -150,9 +176,9 @@ PlasmaCore.ToolTipArea {
 
     // The focused session gets a faint underline, like an active task.
     Rectangle {
-        x: critter.x + critter.px
+        x: item.lightOnly ? Math.round(item.lightCenterX - light.size / 2) : critter.x + critter.px
         y: critter.y + critter.height + 1
-        width: critter.width - critter.px * 2
+        width: item.lightOnly ? light.size : critter.width - critter.px * 2
         height: 2
         radius: 1
         color: item.tint

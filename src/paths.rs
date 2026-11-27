@@ -49,6 +49,11 @@ pub fn workspace_file() -> PathBuf {
     state_dir().join("workspace.json")
 }
 
+/// The workspaces of earlier decks, newest first.
+pub fn workspace_history_file() -> PathBuf {
+    state_dir().join("workspace-history.json")
+}
+
 pub fn log_file() -> PathBuf {
     state_dir().join("daemon.log")
 }

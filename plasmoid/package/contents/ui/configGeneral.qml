@@ -7,6 +7,7 @@ import org.kde.kcmutils as KCM
 KCM.SimpleKCM {
     property alias cfg_binaryPath: binaryPath.text
     property alias cfg_collapseAfter: collapseAfter.value
+    property alias cfg_maxScreenShare: maxScreenShare.value
     property alias cfg_showElapsed: showElapsed.checked
     property alias cfg_spinWhileWorking: spinWhileWorking.checked
     property alias cfg_claudeColoredGlyph: claudeColoredGlyph.checked
@@ -58,9 +59,25 @@ KCM.SimpleKCM {
         }
         QQC2.SpinBox {
             id: collapseAfter
-            Kirigami.FormData.label: i18n("Collapse to counts above:")
+            Kirigami.FormData.label: i18n("Most critters shown:")
             from: 1
             to: 20
+        }
+        QQC2.SpinBox {
+            id: maxScreenShare
+            Kirigami.FormData.label: i18n("Widest island:")
+            from: 0
+            to: 100
+            stepSize: 5
+            textFromValue: (value, locale) => value === 0 ? i18n("No limit") : i18n("%1% of the screen", value)
+            valueFromText: (text, locale) => /^\D/.test(text) ? 0 : parseInt(text)
+        }
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.Wrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+            text: i18n("Short of room, the island drops the wait times, then shows one critter per tab, then a light per session, then a count per state. A portrait screen gets a leaner island than a wide one.")
         }
 
         Item { Kirigami.FormData.isSection: true }

@@ -101,6 +101,9 @@ enum Cmd {
     },
     /// Every tab's panes and their place in it, as JSON.
     Panes,
+    /// Move the divider between two panes (kitty windows; `a` left of or above it) so
+    /// the side holding `a` gets `bias` (0 to 1) of that split.
+    Resize { a: u64, b: u64, bias: f64 },
     /// Close a session's pane (asks first if Claude is working, unless --force).
     Close {
         sid: String,
@@ -133,8 +136,14 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         since: u64,
     },
-    /// Reopen the last saved workspace.
-    Restore,
+    /// Reopen a closed workspace (skips what is already open).
+    Restore {
+        /// Which one: 0 the last deck's (default), 1 the one before, … up to 9.
+        #[arg(default_value_t = 0)]
+        index: usize,
+    },
+    /// List the closed workspaces `restore` can reopen.
+    Workspaces,
     /// Close the deck and every session in it.
     Quit,
     /// The project picker (`--exec`: become a session in the chosen folder).
@@ -485,6 +494,7 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Untile { tab: None } => ok(Request::Untile),
         Cmd::Untile { tab: Some(tab) } => ok(Request::UntileTab { tab }),
         Cmd::Place { sid, next_to, side } => ok(Request::Place { sid, next_to, side }),
+        Cmd::Resize { a, b, bias } => ok(Request::Resize { a, b, bias }),
         Cmd::Panes => {
             let v = call(Request::Panes)?;
             println!("{}", v["tabs"]);
@@ -511,14 +521,21 @@ fn run(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Digest { since } => ok(Request::Digest { since }),
-        Cmd::Restore => ok(Request::Restore),
+        Cmd::Restore { index } => ok(Request::Restore { index }),
+        Cmd::Workspaces => {
+            for (i, w) in daemon::load_history().iter().enumerate() {
+                let names: Vec<&str> = w.sessions.iter().map(|s| s.project.as_str()).collect();
+                println!("{i}  {:>9}  ({})  {}", picker::ago(w.closed_at), names.len(), names.join(", "));
+            }
+            Ok(())
+        }
         Cmd::Quit => ok(Request::Quit),
         Cmd::Pick { exec, placement, from } => {
             enter_folder_of(from.as_deref());
             match picker::pick()? {
                 picker::Picked::Project(dir) if exec => exec_session(&dir),
                 picker::Picked::Project(dir) => ok(Request::New { cwd: Some(dir), placement, pick: false }),
-                picker::Picked::Restore => ok(Request::Restore),
+                picker::Picked::Restore(index) => ok(Request::Restore { index }),
                 picker::Picked::Cancel => Ok(()),
             }
         }

@@ -25,7 +25,9 @@ Rectangle {
     readonly property bool anyBusy: group.counts.working + group.counts.needs_you > 0
     readonly property bool mixedProjects: group.projects.length > 1
     /// The tab's panes where they sit in it, and its shape (height over width).
-    readonly property var panes: Logic.panesFor(group, deckRoot.paneTabs)
+    readonly property var panes: Logic.drawnPanes(group, deckRoot.paneTabs)
+    /// kitty's splits tree for the tab, when it sent one: its dividers can be dragged.
+    readonly property var tree: Logic.kittyTree(group, deckRoot.paneTabs)
     readonly property real aspect: Logic.tabAspect(group, deckRoot.paneTabs, 0.45)
     /// The kitty window of the row under the pointer (its pane lights up on the map).
     property int rowHotWindow: -1
@@ -166,6 +168,7 @@ Rectangle {
                 deckRoot: card.deckRoot
                 dnd: card.dnd
                 panes: card.panes
+                tree: card.tree
                 litWindow: card.rowHotWindow
                 Layout.fillWidth: true
                 Layout.topMargin: Kirigami.Units.smallSpacing
@@ -177,7 +180,8 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.bottomMargin: Kirigami.Units.smallSpacing
                 horizontalAlignment: Text.AlignHCenter
-                text: i18n("Drag a pane (or a line below) to a side of another to rearrange the tab")
+                text: card.tree ? i18n("Drag a pane beside another to rearrange the tab, or a divider to resize")
+                              : i18n("Drag a pane (or a line below) to a side of another to rearrange the tab")
                 font: Kirigami.Theme.smallFont
                 opacity: 0.5
                 elide: Text.ElideRight
