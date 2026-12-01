@@ -24,20 +24,28 @@ Rectangle {
     readonly property string activity: session.error ? "⚠ " + session.error
         : (session.last_action || (session.last_prompt ? "“" + session.last_prompt + "”" : ""))
 
+    /// Being dragged elsewhere: it stays behind, faded, until the drop.
+    readonly property bool lifted: !!(dnd && dnd.session && dnd.session.sid === session.sid)
+
     implicitHeight: col.implicitHeight + Kirigami.Units.largeSpacing * 2
     radius: Kirigami.Units.cornerRadius * 2
-    color: hot
-        ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.10)
-        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.04)
+    // A quiet surface; a soft wash of the state color while it waits unseen, and of
+    // the highlight under the pointer.
+    color: hot ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.09)
+        : !session.seen ? Qt.rgba(tint.r, tint.g, tint.b, 0.07)
+        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.045)
     border.width: 1
-    border.color: !card.session.seen
-        ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.7)
-        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.08)
-    Behavior on color { ColorAnimation { duration: Kirigami.Units.shortDuration } }
-    Behavior on border.color { ColorAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
+    border.color: !session.seen ? Qt.rgba(tint.r, tint.g, tint.b, 0.5)
+        : hot ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.3)
+        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.07)
+    Behavior on color { Tint { quick: true } }
+    Behavior on border.color { Tint {} }
 
-    // What opening it reveals drops in under the header.
-    onOpenChanged: if (open) detailRise.play()
+    // Gives a little under a press, like a button; fades back while it's dragged.
+    scale: grip.pressed && !grip.dragging ? 0.985 : 1
+    opacity: lifted ? 0.4 : 1
+    Behavior on scale { Glide { quick: true } }
+    Behavior on opacity { Glide { quick: true } }
 
     HoverHandler {
         id: hover
@@ -45,22 +53,11 @@ Rectangle {
 
     // Click opens; drag moves the session beside another pane.
     DragGrip {
+        id: grip
         anchors.fill: parent
         dnd: card.dnd
         session: card.session
         onTapped: card.deckRoot.activate(card.session.sid)
-    }
-
-    // Status stripe on the left edge.
-    Rectangle {
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.margins: Kirigami.Units.smallSpacing
-        width: 3
-        radius: 2
-        color: card.tint
-        Behavior on color { ColorAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
     }
 
     ColumnLayout {
@@ -69,7 +66,6 @@ Rectangle {
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.margins: Kirigami.Units.largeSpacing
-        anchors.leftMargin: Kirigami.Units.largeSpacing + 4
         anchors.rightMargin: Kirigami.Units.smallSpacing
         spacing: Kirigami.Units.smallSpacing
 
@@ -148,16 +144,12 @@ Rectangle {
             }
         }
 
-        Loader {
-            id: detailLoader
+        // Claude's latest message and a prompt box, unrolling under the header.
+        Reveal {
             Layout.fillWidth: true
-            active: card.open
-            visible: active
-            transform: Rise {
-                id: detailRise
-                target: detailLoader
-                distance: -Kirigami.Units.gridUnit * 0.4
-            }
+            open: card.open
+            deckRoot: card.deckRoot
+            gap: col.spacing
             sourceComponent: SessionDetail {
                 session: card.session
                 deckRoot: card.deckRoot

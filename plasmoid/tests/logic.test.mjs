@@ -300,9 +300,9 @@ test("usageLines spells the meters out for a tooltip", () => {
     assert.deepEqual(plain(L.usageLines(L.usageMeters({
         five_hour: { used: 23.4, resets_at: now / 1000 + 7800 },
         seven_day: { used: 100, resets_at: now / 1000 + 90000 },
-    }, now))), ["5-hour: 77% left, resets in 2h 10m", "Weekly: used up, resets in 1d 1h"])
+    }, now))), ["5-hour (short bar): 77% left, resets in 2h 10m", "Weekly (tall bar): used up, resets in 1d 1h"])
     assert.deepEqual(plain(L.usageLines(L.usageMeters({ seven_day: { used: 10, resets_at: now / 1000 - 1 } }, now))),
-        ["5-hour: not known yet", "Weekly: 100% left"])
+        ["5-hour (short bar): not known yet", "Weekly (tall bar): 100% left"])
 })
 
 test("usageMeters shows what is left of each limit", () => {
@@ -315,6 +315,9 @@ test("usageMeters shows what is left of each limit", () => {
     }, now))
     assert.deepEqual(m.map(x => [x.label, x.left, x.level]), [["5-hour", 77, "ok"], ["Weekly", 15, "low"]])
     assert.equal(m[0].resetsIn, 7800e3)
+    // The 5-hour gauge is the short one, known or not.
+    assert.deepEqual(m.map(x => x.reach), [5 / 8, 1])
+    assert.equal(plain(L.usageMeters({ seven_day: { used: 1, resets_at: now / 1000 + 60 } }, now))[0].reach, 5 / 8)
     // Green from half left, yellow under half, red under a fifth, and used up at 0.
     const at = used => plain(L.usageMeters({ five_hour: { used, resets_at: now / 1000 + 60 } }, now))[0].level
     assert.deepEqual([0, 50, 50.6, 80, 80.6, 99.4, 100].map(at), ["ok", "ok", "half", "half", "low", "low", "out"])

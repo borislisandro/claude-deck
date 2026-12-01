@@ -46,8 +46,9 @@ Rectangle {
 
     radius: Kirigami.Units.cornerRadius * 2
     color: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.97)
-    border.width: 2
-    border.color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, aimed ? 0.95 : 0.55)
+    border.width: 1
+    border.color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, aimed ? 0.9 : 0.45)
+    Behavior on border.color { Tint { quick: true } }
 
     ColumnLayout {
         anchors.fill: parent

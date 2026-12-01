@@ -16,14 +16,14 @@ PlasmaComponents3.ToolButton {
 
     /// The arrow's angle: down when folded, up when open.
     property real turn: open ? 180 : 0
-    Behavior on turn { NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.OutCubic } }
+    Behavior on turn { Glide {} }
 
     icon.name: "arrow-down-symbolic"
     display: PlasmaComponents3.AbstractButton.IconOnly
     text: open ? openText : closedText
     PlasmaComponents3.ToolTip.text: text
     PlasmaComponents3.ToolTip.visible: hovered
-    Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+    Behavior on opacity { Glide { quick: true } }
 
     // The stock content (the theme's icon, at the theme's size) turns; the background stays.
     Binding {

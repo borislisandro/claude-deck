@@ -9,6 +9,7 @@
  * it out into a tab of its own.
  */
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Layouts
 import QtQuick.Window
 import org.kde.plasma.plasmoid
@@ -26,11 +27,11 @@ PlasmaExtras.Representation {
     Layout.minimumWidth: Kirigami.Units.gridUnit * 26
     Layout.preferredWidth: Kirigami.Units.gridUnit * 30
     // Plasma opens popups at their minimum size, so the minimum carries the real height.
-    Layout.minimumHeight: wantedHeight
-    Layout.preferredHeight: wantedHeight
+    Layout.minimumHeight: shownHeight
+    Layout.preferredHeight: shownHeight
     // Plasma restores the height the popup was last dragged to (popupHeight in the
     // applet's config); the maximum keeps it fitting what it shows instead.
-    Layout.maximumHeight: wantedHeight
+    Layout.maximumHeight: shownHeight
     collapseMarginsHint: true
 
     /// As tall as the content, within reason (the list scrolls past that). Plasma
@@ -41,14 +42,28 @@ PlasmaExtras.Representation {
     /// With sessions to move around, tall enough for the drop map and the "own tab"
     /// strip below it, so a dragged session always has a map worth aiming at.
     readonly property real minHeight: Kirigami.Units.gridUnit * (full.deckRoot.sessions.length > 1 ? 17 : 8)
+    /// Plus the room unrolling cards will take (see Reveal): the popup grows once as
+    /// one starts to open, not along with it.
     readonly property real wantedHeight: Math.round(Math.min(maxHeight, Math.max(minHeight,
-        body.implicitHeight > 0 ? measuredHeight : Kirigami.Units.gridUnit * full.deckRoot.popupUnits)))
+        body.implicitHeight > 0 ? measuredHeight + Math.max(0, full.deckRoot.revealHold)
+                                : Kirigami.Units.gridUnit * full.deckRoot.popupUnits)))
+    /// The height the window takes: the wanted height once a frame has settled (within
+    /// a frame the layouts catch up with a moving card one after another, and the
+    /// window shouldn't follow the steps in between), and never less while a card
+    /// is still unrolling or rolling up: it shrinks once that's done.
+    property real shownHeight: 0
+    onWantedHeightChanged: Qt.callLater(full.settleHeight)
+    function settleHeight() {
+        if (full.deckRoot.revealsMoving > 0 && wantedHeight < shownHeight) return
+        shownHeight = wantedHeight
+    }
 
     // Groups as shown. Frozen while dragging: rebuilding the cards mid-drag would
     // drop the card being dragged.
     // (Assigned, never bound, so nothing updates it behind the drag's back.)
     property var shownGroups: []
     Component.onCompleted: {
+        shownHeight = wantedHeight
         shownGroups = deckRoot.groups
         // The popup is built on its first opening, after `expanded` already flipped.
         if (deckRoot.expanded) Qt.callLater(() => full.opening())
@@ -60,6 +75,9 @@ PlasmaExtras.Representation {
         }
         function onExpandedChanged() {
             if (full.deckRoot.expanded) full.opening()
+        }
+        function onRevealsMovingChanged() {
+            if (full.deckRoot.revealsMoving === 0) Qt.callLater(full.settleHeight)
         }
     }
 
@@ -101,7 +119,7 @@ PlasmaExtras.Representation {
             const g = full.shownGroups.find(g => g.sessions.some(s => s.sid === session.sid))
             return g ? g.sessions.length : 1
         }
-        readonly property bool overOwnTab: ownTab.visible && within(ownTab, pos)
+        readonly property bool overOwnTab: ownTab.shown && within(ownTab, pos)
 
         function within(item, p) {
             return p.x >= item.x && p.y >= item.y && p.x <= item.x + item.width && p.y <= item.y + item.height
@@ -122,7 +140,7 @@ PlasmaExtras.Representation {
                 return
             }
             // Stay on the shown map while the pointer is inside it.
-            if (hoverIndex >= 0 && dropMap.visible && within(dropMap, p)) {
+            if (hoverIndex >= 0 && dropMap.shown && within(dropMap, p)) {
                 refreshRect()
                 return
             }
@@ -155,7 +173,7 @@ PlasmaExtras.Representation {
             if (s) {
                 if (overOwnTab) {
                     full.deckRoot.place(s.sid, 0, "")
-                } else if (dropMap.visible && dropMap.hit && dropMap.hit.window) {
+                } else if (dropMap.shown && dropMap.hit && dropMap.hit.window) {
                     full.deckRoot.place(s.sid, dropMap.hit.window, dropMap.hit.side)
                 }
             }
@@ -281,7 +299,7 @@ PlasmaExtras.Representation {
             id: body
             width: full.width - Kirigami.Units.largeSpacing * 2
             x: Kirigami.Units.largeSpacing
-            spacing: Kirigami.Units.smallSpacing
+            spacing: Math.round(Kirigami.Units.smallSpacing * 1.5)
 
             Item { implicitHeight: Kirigami.Units.smallSpacing }
 
@@ -364,14 +382,38 @@ PlasmaExtras.Representation {
         DropMap {
             id: dropMap
             deckRoot: full.deckRoot
-            visible: dragCtl.active && dragCtl.hoverGroup !== null
-            group: dragCtl.hoverGroup
+            /// Over a tab that takes the drop (what the hit testing goes by). It fades and
+            /// grows in, and glides from card to card as the pointer moves between them.
+            readonly property bool shown: dragCtl.active && dragCtl.hoverGroup !== null
+            /// The last tab it showed, so it doesn't go blank while it fades out.
+            property var lastGroup: null
+            Connections {
+                target: dragCtl
+                function onHoverGroupChanged() { if (dragCtl.hoverGroup) dropMap.lastGroup = dragCtl.hoverGroup }
+            }
+            opacity: shown ? 1 : 0
+            scale: shown ? 1 : 0.96
+            visible: opacity > 0
+            Behavior on opacity { Glide { quick: true } }
+            Behavior on scale { Glide { quick: true } }
+            // Glides only once it's in view: it appears where it's needed, then follows.
+            Behavior on y { enabled: dropMap.opacity > 0.5; Glide { quick: true } }
+            Behavior on height { enabled: dropMap.opacity > 0.5; Glide { quick: true } }
+            layer.enabled: visible
+            layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "black"
+                shadowOpacity: 0.28
+                shadowBlur: 0.7
+                shadowVerticalOffset: 3
+            }
+            group: dragCtl.hoverGroup || lastGroup
             panes: dragCtl.hoverPanes
             aspect: dragCtl.hoverAspect
             dragged: dragCtl.session
             pointer: Qt.point(dragCtl.pos.x - x, dragCtl.pos.y - y)
 
-            readonly property real bottomLimit: ownTab.visible ? ownTab.y - Kirigami.Units.smallSpacing : dragLayer.height
+            readonly property real bottomLimit: ownTab.shown ? ownTab.y - Kirigami.Units.smallSpacing : dragLayer.height
             x: dragCtl.cardRect.x
             width: dragCtl.cardRect.width
             height: Math.min(bottomLimit, wantedHeight)
@@ -382,7 +424,15 @@ PlasmaExtras.Representation {
         // Drop here: the session moves out into a tab of its own.
         Rectangle {
             id: ownTab
-            visible: dragCtl.active && dragCtl.sourcePanes > 1
+            readonly property bool shown: dragCtl.active && dragCtl.sourcePanes > 1
+            visible: shown
+            // Slides up from the popup's bottom edge as the drag starts.
+            opacity: shown ? 1 : 0
+            Behavior on opacity { Glide { quick: true } }
+            transform: Translate {
+                y: ownTab.shown ? 0 : ownTab.height / 2
+                Behavior on y { Glide {} }
+            }
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -391,17 +441,17 @@ PlasmaExtras.Representation {
             radius: Kirigami.Units.cornerRadius * 2
             readonly property color tint: Kirigami.Theme.highlightColor
             color: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.97)
-            border.width: 2
+            border.width: 1
             border.color: Qt.rgba(tint.r, tint.g, tint.b, dragCtl.overOwnTab ? 1 : 0.45)
-            Behavior on border.color { ColorAnimation { duration: Kirigami.Units.shortDuration } }
+            Behavior on border.color { Tint { quick: true } }
 
             Rectangle {
                 anchors.fill: parent
-                anchors.margins: 2
-                radius: parent.radius
+                anchors.margins: 1
+                radius: parent.radius - 1
                 color: ownTab.tint
-                opacity: dragCtl.overOwnTab ? 0.35 : 0.06
-                Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+                opacity: dragCtl.overOwnTab ? 0.28 : 0.06
+                Behavior on opacity { Glide { quick: true } }
             }
             RowLayout {
                 anchors.centerIn: parent
@@ -413,7 +463,7 @@ PlasmaExtras.Representation {
                 }
                 PlasmaComponents3.Label {
                     text: dragCtl.session ? i18n("Drop here to give #%1 %2 a tab of its own", dragCtl.session.index, dragCtl.session.project) : ""
-                    font.bold: dragCtl.overOwnTab
+                    font.weight: dragCtl.overOwnTab ? Font.DemiBold : Font.Normal
                 }
             }
         }
@@ -427,9 +477,22 @@ PlasmaExtras.Representation {
             height: ghostRow.implicitHeight + Kirigami.Units.smallSpacing * 2
             radius: height / 2
             readonly property color tint: dragCtl.session ? full.deckRoot.statusColor(dragCtl.session.status, dragCtl.session.seen) : Kirigami.Theme.textColor
-            color: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.95)
+            color: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.96)
             border.width: 1
-            border.color: tint
+            border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.8)
+            // Lifted off the card: it pops up under the pointer with a soft shadow.
+            scale: dragCtl.active ? 1 : 0.8
+            opacity: dragCtl.active ? 1 : 0
+            Behavior on scale { Glide { bouncy: true } }
+            Behavior on opacity { Glide { quick: true } }
+            layer.enabled: dragCtl.active
+            layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "black"
+                shadowOpacity: 0.32
+                shadowBlur: 0.6
+                shadowVerticalOffset: 3
+            }
             RowLayout {
                 id: ghostRow
                 anchors.centerIn: parent
@@ -455,7 +518,7 @@ PlasmaExtras.Representation {
         running: dragCtl.active
         onTriggered: {
             const f = scroll.contentItem
-            if (!f || f.contentY === undefined || (dropMap.visible && dragCtl.within(dropMap, dragCtl.pos))) return
+            if (!f || f.contentY === undefined || (dropMap.shown && dragCtl.within(dropMap, dragCtl.pos))) return
             const edge = Kirigami.Units.gridUnit * 1.5
             const top = scroll.mapToItem(dragLayer, 0, 0).y
             const bottom = ownTab.visible ? ownTab.y : dragLayer.height

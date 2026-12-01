@@ -71,7 +71,11 @@ Item {
             border.width: map.labels ? 1 : 0
             border.color: lit ? Kirigami.Theme.highlightColor : Qt.rgba(tint.r, tint.g, tint.b, 0.7)
             clip: map.labels
-            Behavior on color { ColorAnimation { duration: Kirigami.Units.shortDuration } }
+            // The pane being dragged out stays behind, faded, until the drop.
+            opacity: map.dnd && map.dnd.session && tile.session && map.dnd.session.sid === tile.session.sid ? 0.4 : 1
+            Behavior on color { Tint { quick: true } }
+            Behavior on border.color { Tint { quick: true } }
+            Behavior on opacity { Glide { quick: true } }
 
             HoverHandler {
                 id: tileHover
@@ -156,10 +160,10 @@ Item {
                 border.width: 2
                 border.color: Kirigami.Theme.highlightColor
                 // Slides to the half under the pointer: quick, so it keeps up with it.
-                Behavior on x { NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic } }
-                Behavior on y { NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic } }
-                Behavior on width { NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic } }
-                Behavior on height { NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic } }
+                Behavior on x { Glide { quick: true } }
+                Behavior on y { Glide { quick: true } }
+                Behavior on width { Glide { quick: true } }
+                Behavior on height { Glide { quick: true } }
 
                 PlasmaComponents3.Label {
                     anchors.centerIn: parent
@@ -229,7 +233,7 @@ Item {
                 radius: 1
                 color: Kirigami.Theme.highlightColor
                 opacity: handle.pressed ? 1 : handle.containsMouse ? 0.7 : 0
-                Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+                Behavior on opacity { Glide { quick: true } }
             }
             // The shares while dragging, as the deck will have them.
             Rectangle {

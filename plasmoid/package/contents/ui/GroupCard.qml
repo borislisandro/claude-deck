@@ -37,28 +37,15 @@ Rectangle {
     // Lights up under the pointer like a session card while its header is hovered
     // (the rows, once open, light up on their own).
     color: headerHover.hovered
-        ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.10)
-        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.04)
+        ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.09)
+        : group.unseen > 0 ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.07)
+        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.045)
     border.width: 1
-    border.color: group.unseen > 0
-        ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.7)
-        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.08)
-    Behavior on color { ColorAnimation { duration: Kirigami.Units.shortDuration } }
-    Behavior on border.color { ColorAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
-
-    // Its sessions drop in under the header when it opens.
-    onOpenChanged: if (open) rowsRise.play()
-
-    Rectangle {
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.margins: Kirigami.Units.smallSpacing
-        width: 3
-        radius: 2
-        color: card.tint
-        Behavior on color { ColorAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
-    }
+    border.color: group.unseen > 0 ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.5)
+        : headerHover.hovered ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.3)
+        : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.07)
+    Behavior on color { Tint { quick: true } }
+    Behavior on border.color { Tint {} }
 
     // A click on the header (not its buttons, which sit above) opens or folds the tab.
     MouseArea {
@@ -76,7 +63,6 @@ Rectangle {
         id: col
         anchors.fill: parent
         anchors.margins: Kirigami.Units.largeSpacing
-        anchors.leftMargin: Kirigami.Units.largeSpacing + 4
         spacing: 2
 
         RowLayout {
@@ -149,57 +135,57 @@ Rectangle {
             }
         }
 
-        ColumnLayout {
-            id: rows
+        // Opened: the tab's map and its sessions unroll under the header.
+        Reveal {
             Layout.fillWidth: true
-            visible: card.open
-            spacing: col.spacing
-            transform: Rise {
-                id: rowsRise
-                target: rows
-                distance: -Kirigami.Units.gridUnit * 0.4
-            }
+            open: card.open
+            deckRoot: card.deckRoot
+            gap: col.spacing
+            sourceComponent: ColumnLayout {
+                id: rows
+                spacing: col.spacing
 
-            // The panes as the deck has them: click one to open it, drag it beside
-            // another to move it.
-            PaneMap {
-                id: paneMap
-                visible: card.open && card.panes.length > 1
-                deckRoot: card.deckRoot
-                dnd: card.dnd
-                panes: card.panes
-                tree: card.tree
-                litWindow: card.rowHotWindow
-                Layout.fillWidth: true
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.preferredHeight: Math.round(Math.max(Kirigami.Units.gridUnit * 3.5,
-                    Math.min(Kirigami.Units.gridUnit * 7, width * card.aspect)))
-            }
-            PlasmaComponents3.Label {
-                visible: paneMap.visible
-                Layout.fillWidth: true
-                Layout.bottomMargin: Kirigami.Units.smallSpacing
-                horizontalAlignment: Text.AlignHCenter
-                text: card.tree ? i18n("Drag a pane beside another to rearrange the tab, or a divider to resize")
-                              : i18n("Drag a pane (or a line below) to a side of another to rearrange the tab")
-                font: Kirigami.Theme.smallFont
-                opacity: 0.5
-                elide: Text.ElideRight
-            }
-
-            Repeater {
-                model: card.open ? card.group.sessions.length : 0
-                delegate: SessionRow {
-                    required property int index
-                    session: card.group.sessions[index] || card.deckRoot.noSession
+                // The panes as the deck has them: click one to open it, drag it beside
+                // another to move it.
+                PaneMap {
+                    id: paneMap
+                    visible: card.panes.length > 1
                     deckRoot: card.deckRoot
                     dnd: card.dnd
-                    showProject: card.mixedProjects
-                    lit: !!session.kitty_window && paneMap.hoveredWindow === session.kitty_window
+                    panes: card.panes
+                    tree: card.tree
+                    litWindow: card.rowHotWindow
                     Layout.fillWidth: true
-                    onHotChanged: {
-                        if (hot) card.rowHotWindow = session.kitty_window || -1
-                        else if (card.rowHotWindow === session.kitty_window) card.rowHotWindow = -1
+                    Layout.topMargin: Kirigami.Units.smallSpacing
+                    Layout.preferredHeight: Math.round(Math.max(Kirigami.Units.gridUnit * 3.5,
+                        Math.min(Kirigami.Units.gridUnit * 7, width * card.aspect)))
+                }
+                PlasmaComponents3.Label {
+                    visible: paneMap.visible
+                    Layout.fillWidth: true
+                    Layout.bottomMargin: Kirigami.Units.smallSpacing
+                    horizontalAlignment: Text.AlignHCenter
+                    text: card.tree ? i18n("Drag a pane beside another to rearrange the tab, or a divider to resize")
+                                  : i18n("Drag a pane (or a line below) to a side of another to rearrange the tab")
+                    font: Kirigami.Theme.smallFont
+                    opacity: 0.5
+                    elide: Text.ElideRight
+                }
+
+                Repeater {
+                    model: card.group.sessions.length
+                    delegate: SessionRow {
+                        required property int index
+                        session: card.group.sessions[index] || card.deckRoot.noSession
+                        deckRoot: card.deckRoot
+                        dnd: card.dnd
+                        showProject: card.mixedProjects
+                        lit: !!session.kitty_window && paneMap.hoveredWindow === session.kitty_window
+                        Layout.fillWidth: true
+                        onHotChanged: {
+                            if (hot) card.rowHotWindow = session.kitty_window || -1
+                            else if (card.rowHotWindow === session.kitty_window) card.rowHotWindow = -1
+                        }
                     }
                 }
             }

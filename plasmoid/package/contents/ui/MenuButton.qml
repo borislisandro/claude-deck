@@ -3,7 +3,8 @@
  * apart from the critters by a thin divider. Its click area runs out to the end
  * of the pill, so it's easy to hit without aiming.
  * Once Claude has reported the usage limits, the divider becomes two thin gauges,
- * 5-hour then weekly (in reading order), and hovering the button gives the figures.
+ * 5-hour then weekly (in reading order), standing on the same line: the 5-hour one
+ * short, the weekly one as tall as a critter. Hovering the button gives the figures.
  */
 import QtQuick
 import org.kde.plasma.plasmoid
@@ -55,7 +56,7 @@ PlasmaCore.ToolTipArea {
         opacity: 0.18
     }
 
-    // What is left of the 5-hour and weekly limits, as tall as a critter.
+    // What is left of the 5-hour (short) and weekly (critter-tall) limits.
     Row {
         id: gauges
         visible: button.showUsage
@@ -64,11 +65,18 @@ PlasmaCore.ToolTipArea {
         x: button.onLeft ? parent.width - width : 0
         Repeater {
             model: button.showUsage ? 2 : 0
-            delegate: UsageGauge {
+            delegate: Item {
+                id: slot
                 required property int index
-                info: button.meters[index] || { known: false }
+                readonly property var info: button.meters[index] || { known: false, reach: 1 }
                 width: Math.max(3, Math.round(button.px * 1.5))
                 height: button.px * 8
+                UsageGauge {
+                    info: slot.info
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: Math.round(parent.height * (slot.info.reach || 1))
+                }
             }
         }
     }

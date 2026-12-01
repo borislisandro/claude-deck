@@ -3,6 +3,8 @@ import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import org.kde.plasma.plasma5support as P5Support
+import "logic.js" as Logic
 
 KCM.SimpleKCM {
     property alias cfg_binaryPath: binaryPath.text
@@ -12,6 +14,7 @@ KCM.SimpleKCM {
     property alias cfg_spinWhileWorking: spinWhileWorking.checked
     property alias cfg_claudeColoredGlyph: claudeColoredGlyph.checked
     property alias cfg_ownBackground: ownBackground.checked
+    property alias cfg_showWhenClosed: showWhenClosed.checked
     property alias cfg_peekOnHover: peekOnHover.checked
     property alias cfg_expandOnReturn: expandOnReturn.checked
     property string cfg_menuButtonSide
@@ -20,6 +23,43 @@ KCM.SimpleKCM {
     property alias cfg_colorYourTurn: colorYourTurn.text
     property alias cfg_colorBackground: colorBackground.text
     property alias cfg_colorExited: colorExited.text
+
+    // The voice model lives in claude-deck's own config file, not the widget's: it is
+    // read when the page opens and written as soon as you pick one.
+    readonly property string bin: binaryPath.text.length > 0 ? Logic.shellQuote(binaryPath.text) : "\"$HOME/.local/bin/claude-deck\""
+    readonly property var voiceModels: [
+        { value: "sonnet", label: i18n("Sonnet") },
+        { value: "opus", label: i18n("Opus") },
+        { value: "haiku", label: i18n("Haiku") },
+        { value: "deck", label: i18n("Same as deck sessions") },
+    ]
+    property string voiceModel: ""
+    property string voiceError: ""
+    property int nonce: 0
+
+    function voiceCmd(args) {
+        nonce += 1
+        voiceSource.connectSource(bin + " voice model " + args + " # " + nonce)
+    }
+    function setVoiceModel(name) {
+        name = name.trim()
+        if (name.length > 0 && name !== voiceModel) voiceCmd(Logic.shellQuote(name))
+    }
+
+    P5Support.DataSource {
+        id: voiceSource
+        engine: "executable"
+        onNewData: (source, data) => {
+            disconnectSource(source)
+            if (data["exit code"] === 0) {
+                voiceModel = (data.stdout || "").trim()
+                voiceError = ""
+            } else {
+                voiceError = (data.stderr || "").trim().split("\n").pop() || i18n("claude-deck could not be run")
+            }
+        }
+    }
+    Component.onCompleted: voiceCmd("")
 
     Kirigami.FormLayout {
         QQC2.CheckBox {
@@ -46,6 +86,10 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: claudeColoredGlyph
             text: i18n("Claude-orange critters")
+        }
+        QQC2.CheckBox {
+            id: showWhenClosed
+            text: i18n("Stay on the panel while the deck is closed (a sleeping critter)")
         }
         QQC2.CheckBox {
             id: ownBackground
@@ -87,6 +131,32 @@ KCM.SimpleKCM {
         QQC2.TextField { id: colorYourTurn; Kirigami.FormData.label: i18n("Your turn:") }
         QQC2.TextField { id: colorBackground; Kirigami.FormData.label: i18n("In background:") }
         QQC2.TextField { id: colorExited; Kirigami.FormData.label: i18n("Exited:") }
+
+        Item { Kirigami.FormData.isSection: true }
+
+        QQC2.ComboBox {
+            id: voiceModelBox
+            Kirigami.FormData.label: i18n("Voice model:")
+            editable: true
+            enabled: voiceModel.length > 0
+            model: voiceModels.map(m => m.label)
+            readonly property int known: voiceModels.findIndex(m => m.value === voiceModel)
+            currentIndex: known
+            editText: known >= 0 ? voiceModels[known].label : voiceModel
+            onActivated: index => setVoiceModel(voiceModels[index].value)
+            onAccepted: {
+                const i = voiceModels.findIndex(m => m.label === editText)
+                setVoiceModel(i >= 0 ? voiceModels[i].value : editText)
+            }
+        }
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+            wrapMode: Text.Wrap
+            font: Kirigami.Theme.smallFont
+            opacity: voiceError ? 1 : 0.7
+            color: voiceError ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+            text: voiceError || i18n("What sessions started with Meta+Space run on. Type a full model id and press Enter for one not listed. Saved at once to ~/.config/claude-deck/config.json.")
+        }
 
         Item { Kirigami.FormData.isSection: true }
 

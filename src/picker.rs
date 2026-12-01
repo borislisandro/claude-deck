@@ -1,5 +1,5 @@
-//! The two small TUIs that run inside deck panes: the project picker (new
-//! session / restore) and the session overview (ctrl+shift+o).
+//! The small TUIs that run inside deck panes: the project picker (new session /
+//! restore), the session overview (ctrl+shift+o) and the "close the deck?" dialog.
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -18,6 +18,10 @@ use crate::{daemon, paths};
 
 const ACCENT: Color = Color::Rgb(0xe3, 0x25, 0x3d);
 const MUTED: Color = Color::Rgb(0x9a, 0x8a, 0x8c);
+/// The selected row: a red-tinted band plus an accent bar at its left edge, so it
+/// stands out on any terminal background rather than blending into it.
+const SELECTED_BG: Color = Color::Rgb(0x55, 0x24, 0x2d);
+const SELECTED_BAR: &str = "▌";
 const GREEN: Color = Color::Rgb(0x5f, 0xbf, 0x7a);
 const YELLOW: Color = Color::Rgb(0xf5, 0xa5, 0x24);
 const RED: Color = Color::Rgb(0xff, 0x5a, 0x6a);
@@ -292,7 +296,13 @@ pub fn pick() -> Result<Picked> {
                 })
                 .collect();
             f.render_stateful_widget(
-                List::new(items).highlight_style(Style::default().bg(Color::Rgb(0x2a, 0x1f, 0x21)).add_modifier(Modifier::BOLD)),
+                List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(SELECTED_BG)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol(Span::styled(SELECTED_BAR, Style::default().fg(ACCENT))),
                 list,
                 &mut state,
             );
@@ -436,7 +446,9 @@ pub fn overview() -> Result<()> {
                     })
                     .collect();
                 f.render_stateful_widget(
-                    List::new(items).highlight_style(Style::default().bg(Color::Rgb(0x2a, 0x1f, 0x21))),
+                    List::new(items)
+                        .highlight_style(Style::default().bg(SELECTED_BG))
+                        .highlight_symbol(Span::styled(SELECTED_BAR, Style::default().fg(ACCENT))),
                     inner,
                     &mut state,
                 );
@@ -472,6 +484,329 @@ pub fn overview() -> Result<()> {
         let _ = std::process::Command::new(paths::self_exe()).args(["activate", &sid]).spawn();
     }
     Ok(())
+}
+
+/// What the "close the deck?" dialog answers with: a user var on its kitty window,
+/// which watcher.py reads (`close` or `keep`).
+const CLOSE_ANSWER_VAR: &str = "deck_close";
+/// The most sessions the dialog lists by name.
+const CLOSE_LIST_MAX: usize = 8;
+
+/// The deck's own "close the deck?" dialog. kitty (watcher.py) opens it in a tab of
+/// its own, filling the window, when the deck window is closed (titlebar X, Alt+F4)
+/// or kitty quits; it lists the sessions that would end. Enter or a click on
+/// "Close deck" closes, Esc keeps. The answer goes back to kitty as a user var.
+pub fn confirm_close(quit: bool) -> Result<()> {
+    use ratatui::crossterm::event::{
+        DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEventKind,
+    };
+    use ratatui::crossterm::execute;
+    use ratatui::layout::Position;
+
+    let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let result = (|| -> Result<bool> {
+        // Which button is selected: true for "Close deck".
+        let mut close = true;
+        let mut buttons = (Rect::default(), Rect::default());
+        let mut state = Value::Null;
+        let mut fetched: Option<std::time::Instant> = None;
+        loop {
+            if fetched.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                state =
+                    proto::call(&Request::State, Duration::from_millis(500)).unwrap_or(Value::Null);
+                fetched = Some(std::time::Instant::now());
+            }
+            terminal.draw(|f| buttons = draw_close(f, &state, quit, close))?;
+            if !event::poll(Duration::from_millis(250))? {
+                continue;
+            }
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                    match k.code {
+                        KeyCode::Char('c') if ctrl => return Ok(false),
+                        KeyCode::Enter | KeyCode::Char(' ') => return Ok(close),
+                        KeyCode::Esc | KeyCode::Char('n' | 'k' | 'q') => return Ok(false),
+                        KeyCode::Char('y' | 'c') => return Ok(true),
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Tab
+                        | KeyCode::BackTab
+                        | KeyCode::Char('h' | 'l') => close = !close,
+                        _ => {}
+                    }
+                }
+                Event::Mouse(m) => {
+                    let at = Position::new(m.column, m.row);
+                    let hit = if buttons.0.contains(at) {
+                        Some(true)
+                    } else if buttons.1.contains(at) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    match (m.kind, hit) {
+                        (MouseEventKind::Down(MouseButton::Left), Some(h)) => return Ok(h),
+                        (MouseEventKind::Moved, Some(h)) => close = h,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    })();
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    // Whatever went wrong, the answer is "keep": the deck stays open.
+    let answer = if matches!(result, Ok(true)) {
+        "close"
+    } else {
+        "keep"
+    };
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = write!(out, "{}", set_user_var(CLOSE_ANSWER_VAR, answer));
+    let _ = out.flush();
+    // kitty closes this tab (or the whole deck) as soon as it reads the answer; until
+    // then, stay, so the answer isn't lost with the window.
+    std::thread::sleep(Duration::from_secs(3));
+    result.map(|_| ())
+}
+
+/// The escape sequence that sets a user var on the kitty window it is written to.
+fn set_user_var(key: &str, value: &str) -> String {
+    format!(
+        "\x1b]1337;SetUserVar={key}={}\x07",
+        base64(value.as_bytes())
+    )
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The dialog's text above its buttons: what closes, and what that ends.
+fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
+    let bright = Style::default()
+        .fg(Color::Rgb(0xf4, 0xee, 0xef))
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(MUTED);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "✻  ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if quit {
+                    "Quit Claude Deck?"
+                } else {
+                    "Close Claude Deck?"
+                },
+                bright,
+            ),
+        ]),
+        Line::default(),
+    ];
+    let Some(sessions) = state["sessions"].as_array() else {
+        lines.push(Line::styled(
+            "Every pane in the deck closes with it.",
+            muted,
+        ));
+        return lines;
+    };
+    if sessions.is_empty() {
+        lines.push(Line::styled("No sessions are open.", muted));
+        return lines;
+    }
+    let n = sessions.len();
+    let busy = sessions
+        .iter()
+        .filter(|s| matches!(s["status"].as_str(), Some("working" | "background")))
+        .count();
+    let mut head = vec![Span::styled(
+        format!(
+            "{n} {} will end.",
+            if n == 1 { "session" } else { "sessions" }
+        ),
+        bright,
+    )];
+    if busy > 0 {
+        let verb = if busy == 1 { "is" } else { "are" };
+        head.push(Span::styled(
+            format!("  {busy} {verb} still working."),
+            Style::default().fg(YELLOW),
+        ));
+    }
+    lines.push(Line::from(head));
+    lines.push(Line::default());
+    let now = state["now"].as_u64().unwrap_or(0);
+    for s in sessions.iter().take(CLOSE_LIST_MAX) {
+        let st = s["status"].as_str().unwrap_or("");
+        let seen = s["seen"].as_bool().unwrap_or(true);
+        let color = status_color(st, seen);
+        let glyph = match (st, seen) {
+            ("needs_you", _) => "◆",
+            ("your_turn", true) => "○",
+            ("background", _) => "◐",
+            ("working" | "your_turn", _) => "●",
+            _ => "◌",
+        };
+        let mut project: String = s["project"].as_str().unwrap_or("").to_string();
+        if project.chars().count() > 22 {
+            project = project.chars().take(21).collect::<String>() + "…";
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {glyph} "), Style::default().fg(color)),
+            Span::styled(
+                format!(
+                    "{:<3}",
+                    s["index"]
+                        .as_u64()
+                        .map(|i| i.to_string())
+                        .unwrap_or_default()
+                ),
+                muted,
+            ),
+            Span::styled(
+                format!("{project:<23}"),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<11}", st.replace('_', " ")),
+                Style::default().fg(color),
+            ),
+            Span::styled(
+                format!(
+                    "{:>5}",
+                    s["since"]
+                        .as_u64()
+                        .map(|t| elapsed(now, t))
+                        .unwrap_or_default()
+                ),
+                muted,
+            ),
+        ]));
+    }
+    if n > CLOSE_LIST_MAX {
+        lines.push(Line::styled(
+            format!("    + {} more", n - CLOSE_LIST_MAX),
+            muted,
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        "Your workspace is saved. In the next deck,",
+        muted,
+    ));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Ctrl+Shift+R",
+            Style::default().fg(Color::Rgb(0xd8, 0xcf, 0xd0)),
+        ),
+        Span::styled(" brings these sessions back.", muted),
+    ]));
+    lines
+}
+
+/// Draw the dialog; returns where its two buttons are ("Close deck", "Keep working").
+fn draw_close(f: &mut ratatui::Frame, state: &Value, quit: bool, close: bool) -> (Rect, Rect) {
+    use ratatui::layout::Margin;
+
+    let body = close_body(state, quit);
+    let area = centered(f.area(), 62, body.len() as u16 + 7);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(area).inner(Margin {
+        horizontal: 2,
+        vertical: 0,
+    });
+    f.render_widget(block, area);
+    let [_, body_area, _, buttons_area, _, keys_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(body), body_area);
+
+    let (close_label, keep_label) = ("   Close deck   ", "  Keep working  ");
+    let gap = 3;
+    let total = (close_label.len() + gap + keep_label.len()) as u16;
+    let x = buttons_area.x + buttons_area.width.saturating_sub(total) / 2;
+    let close_rect = Rect {
+        x,
+        y: buttons_area.y,
+        width: (close_label.len() as u16).min(buttons_area.width),
+        height: 1,
+    };
+    let keep_x = x + (close_label.len() + gap) as u16;
+    let keep_rect = Rect {
+        x: keep_x,
+        y: buttons_area.y,
+        width: (keep_label.len() as u16).min(buttons_area.right().saturating_sub(keep_x)),
+        height: 1,
+    };
+    let idle = Style::default().bg(Color::Rgb(0x2a, 0x1f, 0x21));
+    let close_style = if close {
+        Style::default()
+            .bg(ACCENT)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        idle.fg(ACCENT)
+    };
+    let keep_style = if close {
+        idle.fg(MUTED)
+    } else {
+        Style::default()
+            .bg(Color::Rgb(0xe6, 0xdc, 0xdd))
+            .fg(Color::Rgb(0x1a, 0x12, 0x14))
+            .add_modifier(Modifier::BOLD)
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(close_label, close_style)),
+        close_rect,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(keep_label, keep_style)),
+        keep_rect,
+    );
+
+    let key = Style::default().fg(Color::Rgb(0xd8, 0xcf, 0xd0));
+    let muted = Style::default().fg(MUTED);
+    let keys = Line::from(vec![
+        Span::styled("enter", key),
+        Span::styled(" choose   ", muted),
+        Span::styled("esc", key),
+        Span::styled(" keep working   ", muted),
+        Span::styled("← →", key),
+        Span::styled(" switch", muted),
+    ])
+    .centered();
+    f.render_widget(Paragraph::new(keys), keys_area);
+    (close_rect, keep_rect)
 }
 
 #[cfg(test)]
@@ -522,6 +857,72 @@ mod tests {
         assert_eq!((r.x, r.y, r.width, r.height), (55, 10, 90, 30));
         let tiny = centered(Rect { x: 2, y: 1, width: 40, height: 10 }, 90, 30);
         assert_eq!((tiny.x, tiny.y, tiny.width, tiny.height), (2, 1, 40, 10));
+    }
+
+    #[test]
+    fn the_close_dialog_answers_kitty_with_a_user_var() {
+        assert_eq!(base64(b"close"), "Y2xvc2U=");
+        assert_eq!(base64(b"keep"), "a2VlcA==");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(
+            set_user_var("deck_close", "close"),
+            "\x1b]1337;SetUserVar=deck_close=Y2xvc2U=\x07"
+        );
+    }
+
+    fn text(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_close_dialog_says_what_ends() {
+        let s = |i: u64, status: &str| json!({"index": i, "project": format!("p{i}"), "status": status, "seen": true, "since": 0});
+        let state = json!({"now": 120_000, "sessions": [s(1, "working"), s(2, "your_turn"), s(3, "background")]});
+        let t = text(&close_body(&state, false));
+        assert!(t.contains("Close Claude Deck?"));
+        assert!(
+            t.contains("3 sessions will end.") && t.contains("2 are still working."),
+            "{t}"
+        );
+        assert!(
+            t.contains("p1") && t.contains("p3") && t.contains("your turn") && t.contains("2m")
+        );
+        assert!(t.contains("Ctrl+Shift+R"));
+
+        let one = text(&close_body(
+            &json!({"now": 0, "sessions": [s(1, "your_turn")]}),
+            true,
+        ));
+        assert!(
+            one.contains("Quit Claude Deck?")
+                && one.contains("1 session will end.")
+                && !one.contains("still working"),
+            "{one}"
+        );
+        assert!(
+            text(&close_body(&json!({"sessions": []}), false)).contains("No sessions are open.")
+        );
+        // No daemon to ask: still a clear question.
+        assert!(text(&close_body(&Value::Null, false)).contains("Every pane in the deck closes"));
+
+        let many: Vec<Value> = (1..=11).map(|i| s(i, "your_turn")).collect();
+        let t = text(&close_body(&json!({"now": 0, "sessions": many}), false));
+        assert!(
+            t.contains("p8") && !t.contains("p9 ") && t.contains("+ 3 more"),
+            "{t}"
+        );
+        let long = json!({"sessions": [{"index": 1, "project": "a-very-long-project-name-indeed", "status": "working"}]});
+        assert!(text(&close_body(&long, false)).contains("a-very-long-project-n…"));
     }
 
     #[test]

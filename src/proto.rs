@@ -102,7 +102,20 @@ pub enum Request {
     /// `since`: only sessions that began waiting after this (unix ms).
     Digest { #[serde(default)] since: u64 },
     /// `index`: which closed workspace, 0 the most recent.
-    Restore { #[serde(default)] index: usize },
+    Restore {
+        #[serde(default)]
+        index: usize,
+    },
+    /// A session in a new tab, in `cwd`, that starts on `prompt` (a voice prompt), with
+    /// extra `claude` arguments. `raise`: bring the deck to the front.
+    Launch {
+        cwd: String,
+        prompt: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        raise: bool,
+    },
     Quit,
 }
 
@@ -164,6 +177,12 @@ mod tests {
             Request::Peek { sid: "s".into(), uuid: None },
             Request::Send { sid: "s".into(), text: "line one\nline 'two'".into() },
             Request::Reply { sid: "s".into() },
+            Request::Launch {
+                cwd: "/p".into(),
+                prompt: "fix it".into(),
+                args: vec!["--model".into(), "sonnet".into()],
+                raise: false,
+            },
             Request::Quit,
         ];
         for r in reqs {

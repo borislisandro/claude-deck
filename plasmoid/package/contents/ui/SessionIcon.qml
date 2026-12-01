@@ -58,15 +58,34 @@ PlasmaCore.ToolTipArea {
     location: Plasmoid.location
     interactive: false
 
-    // A new session fades in while the pill widens to make room for it.
-    NumberAnimation {
+    // A new session drops into place with a little bounce, fading in, while the pill
+    // widens to make room for it. Whole pixels all the way, so the sprite stays crisp.
+    property real drop: 0
+    transform: Translate { y: Math.round(item.drop) }
+    ParallelAnimation {
         id: appear
-        target: item; property: "opacity"; from: 0; to: 1
-        duration: Kirigami.Units.longDuration; easing.type: Easing.OutCubic
+        Glide { target: item; property: "opacity"; from: 0; to: 1; quick: true }
+        Glide { target: item; property: "drop"; to: 0; bouncy: true; factor: 1.2 }
     }
     Component.onCompleted: if (fadeIn && Kirigami.Units.longDuration > 1) {
         opacity = 0
+        drop = -item.px * 4
         appear.start()
+    }
+
+    // A soft capsule behind it under the pointer, a little deeper while pressed, like
+    // an item in a menu bar.
+    Rectangle {
+        id: halo
+        anchors.centerIn: parent
+        // Within half the gap to each neighbor, and inside the pill (which clips).
+        width: parent.width + item.px * 2
+        height: critter.height + 2
+        radius: height / 2
+        color: Kirigami.Theme.textColor
+        opacity: press.pressed ? 0.16 : item.containsMouse ? 0.09 : 0
+        visible: opacity > 0
+        Behavior on opacity { Glide { quick: true } }
     }
 
     onContainsMouseChanged: {
@@ -107,7 +126,7 @@ PlasmaCore.ToolTipArea {
         seen: item.seen
         color: item.tint
         waited: item.waited
-        Behavior on y { NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.OutCubic } }
+        Behavior on y { Glide {} }
     }
 
     // How many sessions this tab holds.
@@ -174,19 +193,29 @@ PlasmaCore.ToolTipArea {
         font.features: { "tnum": 1 }
     }
 
-    // The focused session gets a faint underline, like an active task.
+    // The focused session gets a faint underline, like an active task. It grows out
+    // from the middle as focus arrives and shrinks back as it leaves.
     Rectangle {
+        id: underline
+        readonly property bool on: item.isFocused && item.deckRoot.deckActive
         x: item.lightOnly ? Math.round(item.lightCenterX - light.size / 2) : critter.x + critter.px
         y: critter.y + critter.height + 1
         width: item.lightOnly ? light.size : critter.width - critter.px * 2
         height: 2
         radius: 1
         color: item.tint
-        opacity: item.isFocused && item.deckRoot.deckActive ? 0.8 : 0
-        Behavior on opacity { NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
+        opacity: on ? 0.8 : 0
+        transform: Scale {
+            origin.x: underline.width / 2
+            xScale: underline.on ? 1 : 0.3
+            Behavior on xScale { Glide {} }
+        }
+        Behavior on opacity { Glide {} }
+        Behavior on color { Tint {} }
     }
 
     MouseArea {
+        id: press
         anchors.fill: parent
         anchors.leftMargin: -item.hitPadX
         anchors.rightMargin: -item.hitPadX

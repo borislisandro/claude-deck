@@ -5,7 +5,8 @@
  * closer together without wait times, one critter per deck tab (its most urgent
  * session, with a count), a light per session beside one critter, and last a
  * count per state. So a portrait screen gets a leaner island than a wide one.
- * Zero width while the deck isn't running.
+ * While the deck isn't running: one sleeping critter (it wakes and waves while
+ * a voice prompt listens), or zero width with "showWhenClosed" off.
  * The popup opens from its own small button at one end of the pill, so a click
  * that just misses a critter never opens it by surprise.
  */
@@ -59,7 +60,8 @@ Item {
     // carry it instead.
     // Follows the pill, which animates its own width: animating this too would chase
     // a moving target and lag behind it.
-    readonly property real wantedWidth: running ? pill.width + Kirigami.Units.smallSpacing : 0
+    readonly property real wantedWidth: running ? pill.width + Kirigami.Units.smallSpacing
+        : deckRoot.showIdle ? idle.width + Kirigami.Units.smallSpacing : 0
     Layout.minimumWidth: wantedWidth
     Layout.preferredWidth: wantedWidth
     Layout.maximumWidth: wantedWidth
@@ -95,6 +97,35 @@ Item {
         }
     }
 
+    // The deck is closed: Claude naps on the panel. Click opens the deck, middle
+    // click talks to Claude (as Meta+Space does).
+    Item {
+        id: idle
+        visible: !compact.running && compact.deckRoot.showIdle
+        anchors.centerIn: parent
+        width: sleeper.width + compact.pad * 2
+        height: compact.height
+
+        Critter {
+            id: sleeper
+            anchors.centerIn: parent
+            px: compact.px
+            mood: compact.deckRoot.listening ? "waving" : "resting"
+            body: Plasmoid.configuration.claudeColoredGlyph ? "#d97757" : Kirigami.Theme.textColor
+            animated: Plasmoid.configuration.spinWhileWorking
+            opacity: compact.deckRoot.listening || idleMouse.containsMouse ? 1 : 0.7
+            Behavior on opacity { Glide { quick: true } }
+        }
+
+        MouseArea {
+            id: idleMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+            onClicked: mouse => compact.deckRoot.run(mouse.button === Qt.MiddleButton ? "voice" : "toggle")
+        }
+    }
+
     Rectangle {
         id: pill
         visible: compact.running
@@ -112,8 +143,9 @@ Item {
         border.color: compact.deckRoot.unseen > 0
             ? Qt.rgba(compact.attention.r, compact.attention.g, compact.attention.b, 0.75)
             : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
-        Behavior on border.color { ColorAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
-        Behavior on width { NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.OutCubic } }
+        Behavior on border.color { Tint {} }
+        Behavior on color { Tint {} }
+        Behavior on width { Glide {} }
 
         // A slow glow across the pill while anything waits unseen, on the lights' beat
         // (StatusDot): one swell every two. Off with Plasma's animations; the border

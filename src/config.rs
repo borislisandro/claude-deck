@@ -29,6 +29,69 @@ pub struct Config {
     pub claude_args: Vec<String>,
     /// Folders whose subfolders show up in the project picker.
     pub project_roots: Vec<String>,
+    /// Voice prompts (Meta+Space): see `Voice`.
+    pub voice: Voice,
+}
+
+/// Voice prompts: press Meta+Space anywhere, say what you want, and a new deck
+/// session starts on it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct Voice {
+    /// The model voice sessions run with (`--model`); "" for whatever deck sessions use.
+    pub model: String,
+    /// Extra `claude` arguments for voice sessions only, after `claude_args`.
+    pub claude_args: Vec<String>,
+    /// Where a voice session starts when you don't name a project.
+    pub default_dir: String,
+    /// Bring the deck to the front when a voice session starts. Off, it starts in a
+    /// tab of its own and the island shows it, so whatever you were watching stays put.
+    pub open_deck: bool,
+    /// The Whisper model: tiny.en, base.en, small.en, medium.en (English), or
+    /// tiny, base, small, medium, large-v3 (any language).
+    pub stt_model: String,
+    /// What you speak: "en", "pt", … or "auto".
+    pub language: String,
+    /// "cpu", "cuda", or "auto" (CUDA if its libraries are installed).
+    pub stt_device: String,
+    /// Your own speech to text instead: a command whose output is the transcript, with
+    /// "{wav}" standing for the recording (16 kHz mono WAV).
+    pub stt_command: Vec<String>,
+    /// A pause this long (ms) ends what you're saying.
+    pub silence_ms: u64,
+    /// Stop listening if you haven't started talking after this many seconds.
+    pub wait_s: u64,
+    /// The longest a prompt may be, in seconds.
+    pub max_s: u64,
+    /// Pause music and videos (anything that plays through MPRIS) while listening.
+    pub pause_media: bool,
+    /// A chime when listening starts and when the session starts. "deck:listen" is the
+    /// deck's own start chime; any other value is a sound file.
+    pub sounds: bool,
+    pub sound_listen: String,
+    pub sound_done: String,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            model: "sonnet".into(),
+            claude_args: vec![],
+            default_dir: "~".into(),
+            open_deck: false,
+            stt_model: "small.en".into(),
+            language: "en".into(),
+            stt_device: "cpu".into(),
+            stt_command: vec![],
+            silence_ms: 1300,
+            wait_s: 8,
+            max_s: 90,
+            pause_media: true,
+            sounds: true,
+            sound_listen: crate::voice::BUILTIN_LISTEN.into(),
+            sound_done: "/usr/share/sounds/ocean/stereo/outcome-success.oga".into(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -46,6 +109,7 @@ impl Default for Config {
             color_tabs: true,
             claude_args: vec![],
             project_roots: vec!["~/Documents/Github".into()],
+            voice: Voice::default(),
         }
     }
 }
@@ -73,6 +137,41 @@ impl Config {
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
     }
+
+    /// Sets one setting in the config file, keeping everything else in it as it was.
+    pub fn set(keys: &[&str], value: serde_json::Value) -> Result<(), String> {
+        let path = crate::paths::config_file();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let text = set_in(&text, keys, value).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// `text` (a config file) with `keys` set to `value`; the result must still be a config.
+fn set_in(text: &str, keys: &[&str], value: serde_json::Value) -> Result<String, String> {
+    let mut root: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut at = &mut root;
+    for k in &keys[..keys.len() - 1] {
+        let obj = at.as_object_mut().ok_or("not a JSON object")?;
+        at = obj
+            .entry(k.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    at.as_object_mut()
+        .ok_or("not a JSON object")?
+        .insert(keys[keys.len() - 1].to_string(), value);
+    Config::parse(&root.to_string()).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string_pretty(&root).map_err(|e| e.to_string())? + "\n")
 }
 
 pub fn expand_tilde(p: &str) -> String {
@@ -109,6 +208,21 @@ mod tests {
     }
 
     #[test]
+    fn partial_voice_section_keeps_defaults() {
+        let c = Config::parse(r#"{"voice": {"model": "opus", "open_deck": true}}"#).unwrap();
+        assert_eq!(c.voice.model, "opus");
+        assert!(c.voice.open_deck);
+        assert_eq!(c.voice.stt_model, "small.en");
+        assert_eq!(c.voice.silence_ms, 1300);
+        assert!(c.voice.pause_media && c.voice.stt_command.is_empty());
+        assert_eq!(Config::parse("{}").unwrap().voice.model, "sonnet");
+        assert_eq!(
+            Config::parse("{}").unwrap().voice.sound_listen,
+            "deck:listen"
+        );
+    }
+
+    #[test]
     fn broken_config_is_an_error() {
         assert!(Config::parse(r#"{"notify": "yes"}"#).is_err(), "wrong type");
         assert!(Config::parse(r#"{"notify": true,}"#).is_err(), "trailing comma");
@@ -123,5 +237,23 @@ mod tests {
         assert_eq!(expand_tilde_in(home, "/abs/~x"), "/abs/~x");
         assert_eq!(expand_tilde_in(home, "~bob/x"), "~bob/x");
         assert_eq!(expand_tilde_in(home, ""), "");
+    }
+
+    #[test]
+    fn setting_one_key_keeps_the_rest() {
+        let before = "{\n  \"sounds\": true,\n  \"claude_args\": [\"--verbose\"],\n  \"voice\": {\"open_deck\": true}\n}";
+        let after = set_in(before, &["voice", "model"], serde_json::json!("opus")).unwrap();
+        let c = Config::parse(&after).unwrap();
+        assert_eq!(c.voice.model, "opus");
+        assert!(c.sounds && c.voice.open_deck);
+        assert_eq!(c.claude_args, vec!["--verbose"]);
+        // The file's own order stays.
+        assert!(after.find("sounds").unwrap() < after.find("claude_args").unwrap());
+        assert!(after.find("open_deck").unwrap() < after.find("model").unwrap());
+        // A section that isn't there yet is made.
+        let fresh = set_in("{}", &["voice", "model"], serde_json::json!("")).unwrap();
+        assert_eq!(Config::parse(&fresh).unwrap().voice.model, "");
+        // A value of the wrong type is refused.
+        assert!(set_in("{}", &["voice", "model"], serde_json::json!(3)).is_err());
     }
 }

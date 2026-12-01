@@ -1,0 +1,14 @@
+[Desktop Entry]
+# A launcher of its own for the voice shortcut: KWin reads a launcher's actions once,
+# when it first sees it, so an action added to claude-deck.desktop by an upgrade
+# would only work after logging out. A new launcher is read when it is registered.
+Type=Application
+Name=Talk to Claude
+GenericName=Claude Deck voice prompt
+Comment=Say what you want; a Claude Deck session starts on it
+Exec=@BIN@ voice
+Icon=audio-input-microphone
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+X-KDE-Shortcuts=Meta+Space

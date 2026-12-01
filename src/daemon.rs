@@ -190,7 +190,35 @@ fn ensure_runtime_dir() -> Result<()> {
     Ok(())
 }
 
-pub async fn run(cwd: Option<PathBuf>, demo: bool, adopt_kitty: Option<u32>) -> Result<()> {
+/// What the deck's first pane runs when the deck starts for a voice prompt.
+#[derive(Debug, Default)]
+pub struct FirstPane {
+    pub prompt: Option<String>,
+    /// Extra `claude` arguments (the voice model).
+    pub args: Vec<String>,
+    /// Start the deck minimized.
+    pub minimized: bool,
+}
+
+/// The command of a pane that runs a session starting on `prompt`.
+fn prompted_session(prompt: &str, args: &[String]) -> Vec<String> {
+    let mut cmd = vec![
+        paths::self_exe().display().to_string(),
+        "run-session".into(),
+        "--prompt".into(),
+        prompt.into(),
+        "--".into(),
+    ];
+    cmd.extend(args.iter().cloned());
+    cmd
+}
+
+pub async fn run(
+    cwd: Option<PathBuf>,
+    demo: bool,
+    adopt_kitty: Option<u32>,
+    first_pane: FirstPane,
+) -> Result<()> {
     ensure_runtime_dir()?;
     // Held until the process exits.
     let Some(_lock) = acquire_lock(&paths::runtime_dir().join("daemon.lock"))? else {
@@ -280,12 +308,14 @@ pub async fn run(cwd: Option<PathBuf>, demo: bool, adopt_kitty: Option<u32>) -> 
         let exe = paths::self_exe().display().to_string();
         // From a project folder the first pane is a session there; from the desktop
         // (or $HOME) it is the project picker, which also offers to restore.
-        let first: Vec<String> = if cwd.as_deref().is_some_and(|c| c != paths::home()) {
+        let first: Vec<String> = if let Some(p) = &first_pane.prompt {
+            prompted_session(p, &first_pane.args)
+        } else if cwd.as_deref().is_some_and(|c| c != paths::home()) {
             vec![exe, "run-session".into()]
         } else {
             vec![exe, "pick".into(), "--exec".into()]
         };
-        let mut child = kitty::spawn(&start_dir, &first)?;
+        let mut child = kitty::spawn(&start_dir, &first, first_pane.minimized)?;
         *sh.kitty_pid.locked() = child.id();
         let sh2 = sh.clone();
         tokio::spawn(async move {
@@ -632,7 +662,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 moved
             };
             if moved {
-                changed(sh, vec![]);
+                usage_changed(sh);
             }
             Ok(json!({ "ok": true }))
         }
@@ -882,6 +912,27 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true, "waiting": n }))
         }
         Request::Restore { index } => restore(sh, index).await,
+        Request::Launch {
+            cwd,
+            prompt,
+            args,
+            raise,
+        } => {
+            if sh.demo {
+                anyhow::bail!("not in the demo");
+            }
+            let win = kitty::launch(
+                Placement::Tab,
+                &cwd,
+                &prompted_session(&prompt, &args),
+                None,
+            )
+            .await?;
+            if raise {
+                kwin::window(Mode::Activate).await?;
+            }
+            Ok(json!({ "ok": true, "kitty_window": win }))
+        }
         Request::Quit => {
             // The latest splits, resized since kitty last said.
             if !sh.demo {
@@ -1846,17 +1897,21 @@ async fn usage_loop(sh: Sh) {
     loop {
         tick.tick().await;
         let now = now_ms();
-        let (resets, others) = {
+        let (resets, others, moved) = {
             let mut t = sh.usage.locked();
             let before = t.clone();
             let resets = t.due(now, sh.cfg.usage_reset_min_percent as f64, 60 * 60_000);
             let others: Vec<_> = usage::Kind::ALL.iter().filter_map(|k| t.get(*k).map(|w| (*k, w))).collect();
             // Windows that reset quietly are forgotten too.
-            if *t != before && !sh.demo {
+            let moved = *t != before;
+            if moved && !sh.demo {
                 t.save();
             }
-            (resets, others)
+            (resets, others, moved)
         };
+        if moved {
+            usage_changed(&sh);
+        }
         if resets.is_empty() {
             continue;
         }
@@ -1879,8 +1934,14 @@ The {} limit reset too.", r.kind.long()));
         if sh.cfg.kdeconnect_after_min > 0 && sh.cfg.notify_usage_reset {
             notify::kdeconnect(summary);
         }
-        changed(&sh, vec![]);
     }
+}
+
+/// The usage windows moved: a new revision, so the panel's long-poll wakes and takes
+/// the new state (it ignores a state whose revision it has already seen).
+fn usage_changed(sh: &Sh) {
+    sh.store.locked().rev += 1;
+    changed(sh, vec![]);
 }
 
 // ---------------------------------------------------------------------------

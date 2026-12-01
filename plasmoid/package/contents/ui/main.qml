@@ -52,6 +52,12 @@ PlasmoidItem {
         openKeys = o
     }
 
+    /// Room the popup keeps for cards and rows that are unrolling or rolling up
+    /// (see Reveal), so it resizes once per fold instead of on every frame.
+    property real revealHold: 0
+    /// How many of those are moving: the popup doesn't shrink meanwhile.
+    property int revealsMoving: 0
+
     /// Popup height in grid units for its first opening, before its content exists
     /// to be measured.
     readonly property real popupUnits: Logic.popupUnits(groups, openKeys)
@@ -125,13 +131,18 @@ PlasmoidItem {
         ? shellQuote(Plasmoid.configuration.binaryPath)
         : "\"$HOME/.local/bin/claude-deck\""
 
-    Plasmoid.status: !running ? PlasmaCore.Types.HiddenStatus
+    /// The island stays on the panel as a sleeping critter while the deck is closed.
+    readonly property bool showIdle: Plasmoid.configuration.showWhenClosed
+
+    Plasmoid.status: !running ? (showIdle ? PlasmaCore.Types.PassiveStatus : PlasmaCore.Types.HiddenStatus)
         : unseen > 0 ? PlasmaCore.Types.NeedsAttentionStatus
         : PlasmaCore.Types.ActiveStatus
     Plasmoid.icon: "claudedeck"
     Plasmoid.title: "Claude Deck"
     toolTipMainText: "Claude Deck"
-    toolTipSubText: running ? deck.summary : i18n("Not running")
+    toolTipSubText: running ? deck.summary
+        : i18n("Closed. Click to open, Meta+Space to talk to Claude")
+    toolTipItem: IslandToolTip { deckRoot: root }
     preferredRepresentation: compactRepresentation
     switchWidth: Kirigami.Units.gridUnit * 10
     switchHeight: Kirigami.Units.gridUnit * 10
@@ -140,6 +151,11 @@ PlasmoidItem {
     fullRepresentation: FullRepresentation { deckRoot: root }
 
     Plasmoid.contextualActions: [
+        PlasmaCore.Action {
+            text: i18n("Talk to Claude (Meta+Space)")
+            icon.name: "audio-input-microphone-symbolic"
+            onTriggered: root.run("voice")
+        },
         PlasmaCore.Action {
             text: root.running ? i18n("New Session…") : i18n("Open Claude Deck")
             icon.name: "list-add-symbolic"
@@ -220,31 +236,38 @@ PlasmoidItem {
     }
 
     // ---- Running the CLI ----------------------------------------------------
-    property int nonce: 0
-    property var pending: ({})
 
     function shellQuote(s) {
         return Logic.shellQuote(s)
     }
 
     /// Run `claude-deck <args>`; `cb(exitCode, stdout, stderr)` when it finishes.
+    property int nonce: 0
     function run(args, cb) {
         nonce += 1
         // The executable engine keys sources by command line; the comment keeps each unique.
         const cmd = bin + " " + args + " # " + nonce
-        pending[cmd] = cb || null
-        exec.connectSource(cmd)
+        execComponent.createObject(root, { cb: cb || null }).connectSource(cmd)
     }
 
-    P5Support.DataSource {
-        id: exec
-        engine: "executable"
-        connectedSources: []
-        onNewData: (source, data) => {
-            disconnectSource(source)
-            const cb = root.pending[source]
-            delete root.pending[source]
-            if (cb) cb(data["exit code"], data.stdout || "", data.stderr || "")
+    // One short-lived DataSource per command. A DataSource's `data` map gains a property
+    // for every source name it ever sees and never drops it, and each new property
+    // rebuilds the map's metaobject: a long-lived DataSource fed unique command lines
+    // grows without bound and ends up pinning plasmashell's GUI thread (panel freezes).
+    Component {
+        id: execComponent
+        P5Support.DataSource {
+            id: ds
+            property var cb: null
+            engine: "executable"
+            connectedSources: []
+            onNewData: (source, data) => {
+                disconnectSource(source)
+                const done = ds.cb
+                ds.cb = null
+                ds.destroy()
+                if (done) done(data["exit code"], data.stdout || "", data.stderr || "")
+            }
         }
     }
 
@@ -281,7 +304,47 @@ PlasmoidItem {
         onTriggered: root.now = Date.now()
     }
 
-    Component.onCompleted: watch()
+    Component.onCompleted: {
+        watch()
+        voiceWatch()
+    }
+
+    // ---- Voice prompts (claude-deck voice, Meta+Space) ----------------------
+    /// The last state `voice watch` gave: its seq is where the next watch starts.
+    property var voice: ({ phase: "idle", seq: 0 })
+    readonly property bool listening: voiceOverlay.visible && voiceOverlay.listening
+
+    /// Long-polls the voice process; between prompts, `voice watch` waits for the
+    /// next one by itself, so this costs a process every 25 s.
+    function voiceWatch() {
+        run("voice watch --since " + (voice.seq || 0), (code, out) => {
+            let next = null
+            try { next = JSON.parse(out.trim()) } catch (e) {}
+            if (code !== 0 || !next) {
+                // An older claude-deck without voice prompts: don't spin.
+                voiceRetry.start()
+                return
+            }
+            if (next.phase === "idle") {
+                voiceOverlay.lost()
+            } else {
+                root.voice = next
+                voiceOverlay.show(next)
+            }
+            voiceWatch()
+        })
+    }
+
+    Timer {
+        id: voiceRetry
+        interval: 10000
+        onTriggered: root.voiceWatch()
+    }
+
+    VoiceOverlay {
+        id: voiceOverlay
+        deckRoot: root
+    }
 
     // ---- Actions used by the representations -------------------------------
     /// Ends any peek for an action that replaces it (a click, a close, a drop), and

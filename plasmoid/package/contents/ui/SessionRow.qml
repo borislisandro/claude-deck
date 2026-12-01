@@ -29,18 +29,23 @@ Rectangle {
 
     implicitHeight: col.implicitHeight + Kirigami.Units.smallSpacing * 2
     radius: Kirigami.Units.cornerRadius
+    readonly property bool lifted: !!(dnd && dnd.session && dnd.session.sid === session.sid)
     color: hot || lit || open
-        ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, hot || lit ? 0.12 : 0.05)
-        : "transparent"
-    Behavior on color { ColorAnimation { duration: Kirigami.Units.shortDuration } }
+        ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, hot || lit ? 0.11 : 0.05)
+        : Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0)
+    Behavior on color { Tint { quick: true } }
 
-    // What opening it reveals drops in under the line.
-    onOpenChanged: if (open) detailRise.play()
+    // Gives a little under a press; fades back while it's dragged.
+    scale: grip.pressed && !grip.dragging ? 0.985 : 1
+    opacity: lifted ? 0.4 : 1
+    Behavior on scale { Glide { quick: true } }
+    Behavior on opacity { Glide { quick: true } }
 
     HoverHandler {
         id: hover
     }
     DragGrip {
+        id: grip
         anchors.fill: parent
         dnd: row.dnd
         session: row.session
@@ -122,19 +127,15 @@ Rectangle {
             }
         }
 
-        Loader {
-            id: detailLoader
-            transform: Rise {
-                id: detailRise
-                target: detailLoader
-                distance: -Kirigami.Units.gridUnit * 0.4
-            }
+        // Claude's latest message and a prompt box, unrolling under the line.
+        Reveal {
             Layout.fillWidth: true
             Layout.leftMargin: Kirigami.Units.gridUnit
             Layout.rightMargin: Kirigami.Units.smallSpacing
-            Layout.bottomMargin: Kirigami.Units.smallSpacing
-            active: row.open
-            visible: active
+            Layout.bottomMargin: Kirigami.Units.smallSpacing * progress
+            open: row.open
+            deckRoot: row.deckRoot
+            gap: col.spacing
             sourceComponent: SessionDetail {
                 session: row.session
                 deckRoot: row.deckRoot

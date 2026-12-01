@@ -1,7 +1,8 @@
 /*
  * One usage limit (5-hour or weekly) in the popup's header: how much of it is left,
  * big, a bar of what is left, and when it resets. Green while half or more is left,
- * yellow under half, red under a fifth (and once it is used up).
+ * yellow under half, red under a fifth (and once it is used up). Beside its name, the
+ * island's two gauges in small, this one lit: which bar on the island is this limit.
  */
 import QtQuick
 import QtQuick.Layouts
@@ -50,6 +51,31 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
+            // The island's gauges in small (5-hour short, weekly tall), this one lit.
+            Row {
+                id: legend
+                readonly property int tall: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9)
+                spacing: 2
+                Layout.alignment: Qt.AlignVCenter
+                Repeater {
+                    model: [5 / 8, 1]
+                    delegate: Item {
+                        required property real modelData
+                        readonly property bool mine: modelData === (meter.info.reach || 1)
+                        width: 3
+                        height: legend.tall
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            width: parent.width
+                            height: Math.round(legend.tall * parent.modelData)
+                            radius: 1
+                            color: parent.mine ? meter.tint : Kirigami.Theme.textColor
+                            opacity: parent.mine ? 1 : 0.2
+                            Behavior on color { ColorAnimation { duration: Kirigami.Units.longDuration } }
+                        }
+                    }
+                }
+            }
             PlasmaComponents3.Label {
                 text: meter.info.label
                 font: Kirigami.Theme.smallFont

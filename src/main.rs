@@ -15,6 +15,7 @@ mod proto;
 mod run_session;
 mod state;
 mod usage;
+mod voice;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -158,12 +159,22 @@ enum Cmd {
     },
     /// The session overview (ctrl+shift+o).
     Overview,
+    /// The "close the deck?" dialog kitty opens when the deck window is closed.
+    #[command(hide = true)]
+    ConfirmClose {
+        /// Asked because kitty is quitting, not because one window is closing.
+        #[arg(long)]
+        quit: bool,
+    },
     /// What every deck pane runs: claude with the deck's hooks.
     RunSession {
         #[arg(long)]
         sid: Option<String>,
         #[arg(long)]
         resume: Option<String>,
+        /// What the first Claude starts on.
+        #[arg(long)]
+        prompt: Option<String>,
         /// The kitty pane this was opened from: start in its folder.
         #[arg(long, value_name = "WINDOW")]
         from: Option<String>,
@@ -191,11 +202,48 @@ enum Cmd {
         /// Take over a running deck kitty (used by `upgrade`).
         #[arg(long, hide = true)]
         adopt_kitty: Option<u32>,
+        /// The first pane is a session starting on this prompt (a voice prompt).
+        #[arg(long, hide = true)]
+        prompt: Option<String>,
+        /// Start the deck minimized.
+        #[arg(long, hide = true)]
+        minimized: bool,
+        /// Extra `claude` arguments for the --prompt session.
+        #[arg(last = true, hide = true)]
+        session_args: Vec<String>,
+    },
+    /// Talk to Claude: listen, and start a session on what you say (Meta+Space).
+    /// Run again while listening to send at once.
+    Voice {
+        #[command(subcommand)]
+        action: Option<VoiceCmd>,
+        /// Listen to this audio file instead of the microphone (for trying it out).
+        #[arg(long, hide = true)]
+        audio: Option<PathBuf>,
+        /// Print the session it would start instead of starting it.
+        #[arg(long, hide = true)]
+        dry_run: bool,
     },
     /// Swap in a newly installed claude-deck without closing the deck or its sessions.
     Upgrade,
     /// Check that everything the deck needs is in place.
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum VoiceCmd {
+    /// Install offline speech to text (faster-whisper) and download its model.
+    Setup,
+    /// Stop listening without starting anything.
+    Cancel,
+    /// Show the model voice sessions use, or set it: sonnet, opus, haiku, a full model
+    /// id, or "deck" for whatever deck sessions use.
+    Model { name: Option<String> },
+    /// For the panel: the voice prompt's state as JSON, once it moves past --since.
+    Watch {
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+    },
 }
 
 fn call(req: Request) -> Result<Value> {
@@ -208,6 +256,11 @@ fn ok(req: Request) -> Result<()> {
 
 /// Start the daemon in the background (detached from this terminal) and wait for it.
 fn start_daemon(cwd: Option<PathBuf>) -> Result<()> {
+    start_daemon_with(cwd, &[])
+}
+
+/// `start_daemon`, with more `daemon` arguments (a voice prompt's first pane).
+pub fn start_daemon_with(cwd: Option<PathBuf>, extra: &[String]) -> Result<()> {
     std::fs::create_dir_all(paths::state_dir())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
     let mut c = std::process::Command::new(paths::self_exe());
@@ -215,7 +268,10 @@ fn start_daemon(cwd: Option<PathBuf>) -> Result<()> {
     if let Some(cwd) = cwd {
         c.arg("--cwd").arg(cwd);
     }
-    c.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    c.args(extra);
+    c.stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
     unsafe {
         c.pre_exec(|| {
             libc::setsid();
@@ -375,6 +431,10 @@ fn doctor_checks() -> Vec<(Level, String)> {
     let bin_dir = paths::home().join(".local/bin");
     if exe.starts_with(&bin_dir) && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == bin_dir)) {
         out.push((Warn, format!("{} is not on your PATH", bin_dir.display())));
+    }
+    match voice::readiness(&config::Config::load()) {
+        Result::Ok(s) => out.push((Ok, s)),
+        Err(s) => out.push((Warn, s)),
     }
     out.push((Ok, format!("log: {}", paths::log_file().display())));
     out
@@ -540,9 +600,16 @@ fn run(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Overview => picker::overview(),
-        Cmd::RunSession { sid, resume, from, extra } => {
+        Cmd::ConfirmClose { quit } => picker::confirm_close(quit),
+        Cmd::RunSession {
+            sid,
+            resume,
+            prompt,
+            from,
+            extra,
+        } => {
             enter_folder_of(from.as_deref());
-            std::process::exit(run_session::run(sid, resume, extra))
+            std::process::exit(run_session::run(sid, resume, prompt, extra))
         }
         Cmd::Hook => {
             hook::run();
@@ -552,10 +619,50 @@ fn run(cmd: Cmd) -> Result<()> {
             usage::run_statusline(chain);
             Ok(())
         }
-        Cmd::Daemon { cwd, demo, adopt_kitty } => {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-            rt.block_on(daemon::run(cwd, demo, adopt_kitty))
+        Cmd::Daemon {
+            cwd,
+            demo,
+            adopt_kitty,
+            prompt,
+            minimized,
+            session_args,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(daemon::run(
+                cwd,
+                demo,
+                adopt_kitty,
+                daemon::FirstPane {
+                    prompt,
+                    args: session_args,
+                    minimized,
+                },
+            ))
         }
+        Cmd::Voice {
+            action: None,
+            audio,
+            dry_run,
+        } => voice::toggle(voice::Trial { audio, dry_run }),
+        Cmd::Voice {
+            action: Some(VoiceCmd::Setup),
+            ..
+        } => voice::setup(),
+        Cmd::Voice {
+            action: Some(VoiceCmd::Cancel),
+            ..
+        } => voice::cancel(),
+        Cmd::Voice {
+            action: Some(VoiceCmd::Model { name }),
+            ..
+        } => voice::model(name),
+        Cmd::Voice {
+            action: Some(VoiceCmd::Watch { since }),
+            ..
+        } => voice::watch(since),
         Cmd::Upgrade => upgrade(),
     }
 }
@@ -612,5 +719,60 @@ mod tests {
         assert!(matches!(c.cmd, Some(Cmd::Send { ref text, .. }) if text.join(" ") == "run --the tests"));
         assert!(Cli::try_parse_from(["claude-deck", "send", "abc"]).is_err(), "needs text");
         assert!(Cli::try_parse_from(["claude-deck"]).unwrap().cmd.is_none());
+        let c = Cli::try_parse_from([
+            "claude-deck",
+            "run-session",
+            "--prompt",
+            "fix it",
+            "--",
+            "--model",
+            "sonnet",
+        ])
+        .unwrap();
+        assert!(
+            matches!(c.cmd, Some(Cmd::RunSession { prompt: Some(ref p), ref extra, .. }) if p == "fix it" && extra == &["--model", "sonnet"])
+        );
+        let c = Cli::try_parse_from([
+            "claude-deck",
+            "daemon",
+            "--cwd",
+            "/p",
+            "--prompt",
+            "hi",
+            "--minimized",
+            "--",
+            "--model",
+            "opus",
+        ])
+        .unwrap();
+        assert!(
+            matches!(c.cmd, Some(Cmd::Daemon { minimized: true, prompt: Some(_), ref session_args, .. }) if session_args == &["--model", "opus"])
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["claude-deck", "voice"]).unwrap().cmd,
+            Some(Cmd::Voice {
+                action: None,
+                dry_run: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["claude-deck", "voice", "model", "opus"])
+                .unwrap()
+                .cmd,
+            Some(Cmd::Voice {
+                action: Some(VoiceCmd::Model { name: Some(_) }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["claude-deck", "voice", "watch", "--since", "5"])
+                .unwrap()
+                .cmd,
+            Some(Cmd::Voice {
+                action: Some(VoiceCmd::Watch { since: 5 }),
+                ..
+            })
+        ));
     }
 }

@@ -108,7 +108,14 @@ fn menu(code: Option<i32>) -> Next {
     next
 }
 
-pub fn run(sid: Option<String>, resume: Option<String>, extra: Vec<String>) -> i32 {
+/// `prompt`: what the first Claude starts on (a voice prompt). Not sent again when the
+/// conversation is resumed or a new one started from the exit menu.
+pub fn run(
+    sid: Option<String>,
+    resume: Option<String>,
+    prompt: Option<String>,
+    extra: Vec<String>,
+) -> i32 {
     let sid = sid.unwrap_or_else(new_sid);
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "/".into());
     let kitty_window: Option<u64> = std::env::var("KITTY_WINDOW_ID").ok().and_then(|w| w.parse().ok());
@@ -127,6 +134,7 @@ pub fn run(sid: Option<String>, resume: Option<String>, extra: Vec<String>) -> i
         libc::signal(libc::SIGQUIT, ignore as *const () as libc::sighandler_t);
     }
 
+    let mut prompt = prompt.filter(|p| !p.trim().is_empty());
     let mut resume_id = resume;
     let mut continue_last = false;
     loop {
@@ -138,7 +146,10 @@ pub fn run(sid: Option<String>, resume: Option<String>, extra: Vec<String>) -> i
         } else if std::mem::take(&mut continue_last) {
             cmd.arg("--continue");
         }
-        cmd.args(&extra).env("CLAUDE_DECK_SID", &sid).env_remove("KITTY_CONFIG_DIRECTORY");
+        cmd.args(&extra)
+            .args(prompt.take())
+            .env("CLAUDE_DECK_SID", &sid)
+            .env_remove("KITTY_CONFIG_DIRECTORY");
         for v in PARENT_SESSION_VARS {
             cmd.env_remove(v);
         }

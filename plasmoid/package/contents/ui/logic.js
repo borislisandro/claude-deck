@@ -73,28 +73,31 @@ function span(ms) {
 }
 
 /// The 5-hour and weekly limits, for the popup: [{ key, label, known, left (percent
-/// left, whole), resetsIn (ms), level }]. The level is "ok" from half left up,
+/// left, whole), resetsIn (ms), level, reach }]. `reach` is how tall the limit's gauge
+/// stands, as a share of the weekly one's: the 5-hour gauge is the short one, so the
+/// two tell apart at a glance (short window, short bar). The level is "ok" from half left up,
 /// "half" under 50% left, "low" under 20% and "out" once nothing is left. `usage` is the
 /// daemon's { five_hour: { used, resets_at (s) }, seven_day: … }; a window whose reset
 /// time has passed is full again. Empty while no window is known at all.
 function usageMeters(usage, nowMs) {
-    const kinds = [["five_hour", "5-hour"], ["seven_day", "Weekly"]]
+    const kinds = [["five_hour", "5-hour", 5 / 8], ["seven_day", "Weekly", 1]]
     const u = usage || {}
     if (!kinds.some(k => u[k[0]])) return []
-    return kinds.map(([key, label]) => {
+    return kinds.map(([key, label, reach]) => {
         const w = u[key]
-        if (!w || typeof w.used !== "number") return { key, label, known: false, left: 0, resetsIn: 0, level: "ok" }
+        if (!w || typeof w.used !== "number") return { key, label, known: false, left: 0, resetsIn: 0, level: "ok", reach }
         const resetsIn = Math.max(0, (w.resets_at || 0) * 1000 - nowMs)
         const left = resetsIn > 0 ? Math.max(0, Math.min(100, Math.round(100 - w.used))) : 100
         const level = left <= 0 ? "out" : left < 20 ? "low" : left < 50 ? "half" : "ok"
-        return { key, label, known: true, left, resetsIn, level }
+        return { key, label, known: true, left, resetsIn, level, reach }
     })
 }
 
-/// The usage meters as tooltip lines: "5-hour: 77% left, resets in 2h 10m".
+/// The usage meters as tooltip lines, naming each one's gauge on the island:
+/// "5-hour (short bar): 77% left, resets in 2h 10m".
 function usageLines(meters) {
-    return (meters || []).map(m => !m.known ? m.label + ": not known yet"
-        : m.label + ": " + (m.left <= 0 ? "used up" : m.left + "% left")
+    return (meters || []).map(m => m.label + " (" + (m.reach < 1 ? "short" : "tall") + " bar): "
+        + (!m.known ? "not known yet" : (m.left <= 0 ? "used up" : m.left + "% left"))
             + (m.resetsIn > 0 ? ", resets in " + span(m.resetsIn) : ""))
 }
 

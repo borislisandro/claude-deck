@@ -101,7 +101,7 @@ Item {
         radius: width / 2
         color: dot.color
         opacity: dot.calling ? 0.22 : (dot.working ? 0.12 : (dot.background ? 0.08 : 0))
-        Behavior on opacity { NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
+        Behavior on opacity { Glide {} }
     }
 
     Rectangle {
@@ -114,6 +114,6 @@ Item {
         border.width: dot.exited ? Math.max(1, dot.size * 0.2) : 0
         border.color: dot.color
         opacity: (dot.status === "your_turn" && dot.seen ? 0.85 : 1) * dot.pulse
-        Behavior on color { ColorAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutQuad } }
+        Behavior on color { Tint {} }
     }
 }

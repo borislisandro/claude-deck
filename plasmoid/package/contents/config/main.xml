@@ -40,6 +40,10 @@
       <label>Open the popup when you leave a fullscreen app and sessions are waiting</label>
       <default>true</default>
     </entry>
+    <entry name="showWhenClosed" type="Bool">
+      <label>Keep a sleeping critter on the panel while the deck is closed</label>
+      <default>true</default>
+    </entry>
     <entry name="menuButtonSide" type="String">
       <label>Which end of the island holds the popup button: "left" or "right"</label>
       <default>right</default>

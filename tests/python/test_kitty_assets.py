@@ -434,6 +434,151 @@ class WatcherWithoutDaemonTest(unittest.TestCase):
         watcher.on_close(boss, t1.wins[0], {})
 
 
+# ---- watcher.py: asking before the deck closes -------------------------------------
+
+class CloseBoss(Boss):
+    """A boss with the parts of kitty's close machinery the watcher hooks."""
+
+    def __init__(self, *tms):
+        super().__init__(*tms)
+        self.os_window_map = {tm.os_window_id: tm for tm in tms}
+        self.kitty_asked, self.os_closes, self.focused, self.launches = [], [], [], []
+
+    def confirm_os_window_close(self, os_window_id):
+        self.kitty_asked.append(('window', os_window_id))
+
+    def quit(self, *args):
+        self.kitty_asked.append(('quit', None))
+
+    def set_active_window(self, w, switch_os_window_if_needed=False):
+        self.focused.append(w.id)
+
+    def mark_os_window_for_close(self, os_window_id, request_type='imperative'):
+        self.os_closes.append((os_window_id, request_type))
+
+
+def _install_close_stubs():
+    from kitty import fast_data_types as fdt
+    fdt.IMPERATIVE_CLOSE_REQUESTED, fdt.NO_CLOSE_REQUESTED, fdt.CLOSE_BEING_CONFIRMED = 'imperative', 'no', 'confirming'
+    fdt.quit_requests = []
+    fdt.set_application_quit_request = fdt.quit_requests.append
+    launch_mod = types.ModuleType('kitty.launch')
+    launch_mod.fail = False
+
+    def parse_launch_args(args):
+        # Options up to the command, as kitty's own parser reads them.
+        i = next(i for i, a in enumerate(args) if not a.startswith('--'))
+        return types.SimpleNamespace(opts=args[:i], args=args[i:])
+
+    def launch(boss, opts, args, target_tab=None):
+        boss.launches.append((opts, args))
+        if launch_mod.fail:
+            return None
+        w = Window(500 + len(boss.launches))
+        w.actions_on_close, w.user_vars = [], {'deck_dialog': '1'}
+        target_tab.tm.tabs.append(Tab(900 + len(boss.launches), [w]))
+        target_tab.tm.tabs[-1].tm = target_tab.tm
+        return w
+
+    launch_mod.parse_launch_args, launch_mod.launch = parse_launch_args, launch
+    sys.modules['kitty.launch'] = launch_mod
+    return fdt, launch_mod
+
+
+class CloseDialogTest(unittest.TestCase):
+    def setUp(self):
+        self.fdt, self.launch = _install_close_stubs()
+        self.launch.fail = False
+        watcher._dialog.clear()
+        # A fresh class each time: the hooks patch the class, as they do kitty's Boss.
+        cls = type('KittyBoss', (CloseBoss,), {})
+        t1 = Tab(10, [Window(1, Geo(0, 0, 50, 100)), Window(2, Geo(50, 0, 100, 100))])
+        self.boss = cls(TabManager([t1, Tab(20, [Window(3)])]))
+        _boss_holder['boss'] = self.boss
+        watcher._install_close_hooks(self.boss)
+
+    def dialog(self):
+        return self.boss.window_id_map[watcher._dialog['win']]
+
+    def test_closing_the_window_opens_one_dialog_for_the_whole_deck(self):
+        self.boss.confirm_os_window_close(1)
+        self.assertEqual(self.boss.kitty_asked, [], "kitty's own prompt is not shown")
+        opts, args = self.boss.launches[0]
+        self.assertIn('--type=tab', opts)
+        self.assertIn('--var=deck_dialog=1', opts)
+        self.assertEqual(args[1:], ['confirm-close'])
+        # Asking again brings the open dialog forward instead of opening another.
+        self.boss.confirm_os_window_close(1)
+        self.assertEqual(len(self.boss.launches), 1)
+        self.assertEqual(self.boss.focused, [self.dialog().id])
+
+    def test_close_closes_the_window(self):
+        self.boss.confirm_os_window_close(1)
+        watcher.on_set_user_var(self.boss, self.dialog(), {'key': 'deck_close', 'value': 'close'})
+        self.assertEqual(self.boss.os_closes, [(1, 'imperative')])
+        self.assertEqual(self.boss.closed, [])
+        # The dialog then goes with the window; that is not a second answer.
+        watcher._on_dialog_closed(self.dialog())
+        self.assertEqual(self.boss.os_closes, [(1, 'imperative')])
+
+    def test_keep_keeps_the_window_and_closes_the_dialog(self):
+        self.boss.confirm_os_window_close(1)
+        w = self.dialog()
+        watcher.on_set_user_var(self.boss, w, {'key': 'deck_close', 'value': 'keep'})
+        self.assertEqual(self.boss.os_closes, [(1, 'no')])
+        self.assertEqual(self.boss.closed, [w.id])
+        # Closing the deck later asks again.
+        self.boss.confirm_os_window_close(1)
+        self.assertEqual(len(self.boss.launches), 2)
+
+    def test_a_dialog_closed_without_an_answer_keeps_the_deck(self):
+        self.boss.confirm_os_window_close(1)
+        watcher._on_dialog_closed(self.dialog())
+        self.assertEqual(self.boss.os_closes, [(1, 'no')])
+        # Unless the answer was already on the window.
+        self.boss.confirm_os_window_close(1)
+        w = self.dialog()
+        w.user_vars['deck_close'] = 'close'
+        watcher._on_dialog_closed(w)
+        self.assertEqual(self.boss.os_closes[-1], (1, 'imperative'))
+
+    def test_other_windows_user_vars_are_not_answers(self):
+        self.boss.confirm_os_window_close(1)
+        watcher.on_set_user_var(self.boss, self.boss.window_id_map[1], {'key': 'deck_close', 'value': 'close'})
+        self.assertEqual(self.boss.os_closes, [])
+
+    def test_quit_asks_the_same_way(self):
+        self.boss.quit()
+        self.assertEqual(self.boss.kitty_asked, [])
+        self.assertEqual(self.boss.launches[0][1][1:], ['confirm-close', '--quit'])
+        self.assertEqual(self.fdt.quit_requests, ['confirming'])
+        watcher.on_set_user_var(self.boss, self.dialog(), {'key': 'deck_close', 'value': 'close'})
+        self.assertEqual(self.fdt.quit_requests, ['confirming', 'imperative'])
+
+    def test_kitty_asks_when_the_dialog_cannot_open(self):
+        self.launch.fail = True
+        self.boss.confirm_os_window_close(1)
+        self.boss.quit()
+        self.assertEqual(self.boss.kitty_asked, [('window', 1), ('quit', None)])
+        # An OS window kitty doesn't know is kitty's business too.
+        self.launch.fail = False
+        self.boss.confirm_os_window_close(77)
+        self.assertEqual(self.boss.kitty_asked[-1], ('window', 77))
+
+    def test_hooks_install_once_and_keep_kittys_action_info(self):
+        cls = type(self.boss)
+        hooked = cls.quit
+        watcher._install_close_hooks(self.boss)
+        self.assertIs(cls.quit, hooked)
+        self.assertEqual(cls.quit.__name__, 'quit')
+
+    def test_the_dialogs_tab_says_what_it_is(self):
+        self.boss.confirm_os_window_close(1)
+        tab = self.dialog().tab
+        t = tab_bar.draw_title({'fmt': Fmt(), 'title': 'x', 'tab_id': tab.id, 'index': 3})
+        self.assertIn('Close the deck?', t)
+
+
 # ---- tab_bar.py: tab titles -------------------------------------------------------
 
 class Fg:

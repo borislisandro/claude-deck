@@ -4,8 +4,20 @@
 #   packaging/install.sh                 build, install the binary, widget, icon, launcher, shortcuts
 #   packaging/install.sh --add-to-panel  also put the island on your top panel, left of the
 #                                        first system monitor widget, as its own island
+#   packaging/install.sh --voice         also set up voice prompts (Meta+Space): offline
+#                                        speech to text, about 1 GB in ~/.local/share
 #   packaging/install.sh --uninstall     remove everything again
 set -euo pipefail
+
+ADD_TO_PANEL=0; VOICE=0; UNINSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --add-to-panel) ADD_TO_PANEL=1 ;;
+        --voice) VOICE=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
 
 cd "$(dirname "$0")/.."
 BIN_DIR="$HOME/.local/bin"
@@ -15,10 +27,11 @@ WIDGET_ID="com.borislisandro.claudedeck"
 
 say() { printf '\033[1;38;2;217;119;87m✻\033[0m %s\n' "$*"; }
 
-if [[ "${1:-}" == "--uninstall" ]]; then
+if (( UNINSTALL )); then
     "$BIN" quit 2>/dev/null || true
     kpackagetool6 -t Plasma/Applet -r "$WIDGET_ID" 2>/dev/null || true
     rm -f "$BIN" "$APPS/claude-deck.desktop" "$HOME/.local/share/kglobalaccel/claude-deck.desktop" \
+          "$APPS/claude-deck-voice.desktop" "$HOME/.local/share/kglobalaccel/claude-deck-voice.desktop" \
           "$HOME/.local/share/icons/hicolor/scalable/apps/claudedeck.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/claude-deck.svg"
     rm -rf "$HOME/.local/share/claude-deck"
     say "Uninstalled. Your saved workspace is kept in ~/.local/state/claude-deck."
@@ -46,26 +59,34 @@ fi
 
 # The icon name has no dash on purpose: KDE trims "claude-deck" to "claude" when a theme lacks it,
 # which picks up a theme's Anthropic logo instead of ours.
-say "Installing the launcher and global shortcuts (Meta+C, Meta+Shift+C)"
+say "Installing the launcher and global shortcuts (Meta+C, Meta+Shift+C, Meta+Space)"
 install -Dm644 packaging/claude-deck.svg "$HOME/.local/share/icons/hicolor/scalable/apps/claudedeck.svg"
 mkdir -p "$APPS" "$HOME/.local/share/kglobalaccel"
-sed "s|@BIN@|$BIN|g" packaging/claude-deck.desktop > "$APPS/claude-deck.desktop"
-ln -sf "$APPS/claude-deck.desktop" "$HOME/.local/share/kglobalaccel/claude-deck.desktop"
+for f in claude-deck claude-deck-voice; do
+    sed "s|@BIN@|$BIN|g" "packaging/$f.desktop" > "$APPS/$f.desktop"
+    ln -sf "$APPS/$f.desktop" "$HOME/.local/share/kglobalaccel/$f.desktop"
+done
 kbuildsycoca6 >/dev/null 2>&1 || true
 # kglobalaccel reads launcher shortcuts at login; register them now too, the way
 # System Settings does, so they work without logging out.
-register_shortcut() { # action-id friendly-name qt-key-code
-    local id="['claude-deck.desktop', '$1', 'Claude Deck', '$2']"
+register_shortcut() { # action-id friendly-name qt-key-code [launcher]
+    local launcher="${4:-claude-deck.desktop}" component="${5:-Claude Deck}"
+    local id="['$launcher', '$1', '$component', '$2']"
     gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
         --method org.kde.KGlobalAccel.doRegister "$id" >/dev/null 2>&1 || return 0
     gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
         --method org.kde.KGlobalAccel.setShortcutKeys "$id" "[([$3],)]" 4 >/dev/null 2>&1 || true
 }
-META=$((0x10000000)); SHIFT=$((0x02000000)); KEY_C=$((0x43))
+META=$((0x10000000)); SHIFT=$((0x02000000)); KEY_C=$((0x43)); KEY_SPACE=$((0x20))
 register_shortcut _launch "Claude Deck" $((META + KEY_C))
 register_shortcut NextWaiting "Jump to the Session Waiting Longest" $((META + SHIFT + KEY_C))
+# An earlier install put the voice shortcut on the main launcher, where KWin never
+# found it: free Meta+Space there first.
+gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
+    --method org.kde.KGlobalAccel.unregister claude-deck.desktop Voice >/dev/null 2>&1 || true
+register_shortcut _launch "Talk to Claude" $((META + KEY_SPACE)) claude-deck-voice.desktop "Talk to Claude"
 
-if [[ "${1:-}" == "--add-to-panel" ]]; then
+if (( ADD_TO_PANEL )); then
     say "Adding the island to the top panel"
     script=$(cat <<'JS'
 const id = "com.borislisandro.claudedeck";
@@ -107,7 +128,17 @@ JS
         --method org.kde.PlasmaShell.evaluateScript "$script" >/dev/null
 fi
 
+if (( VOICE )); then
+    say "Setting up voice prompts (offline speech to text)"
+    "$BIN" voice setup 2>&1 | sed 's/^/  /'
+fi
+
 say "Done. Press Meta+C (or run: claude-deck) to open the deck."
+if [[ -x "$HOME/.local/share/claude-deck/voice/env/bin/python" ]]; then
+    say "Press Meta+Space anywhere and talk to start a session."
+else
+    say "For voice prompts (Meta+Space): packaging/install.sh --voice, or claude-deck voice setup"
+fi
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) say "Note: $BIN_DIR is not on your PATH." ;;

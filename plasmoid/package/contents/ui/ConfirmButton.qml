@@ -24,7 +24,7 @@ PlasmaComponents3.ToolButton {
     PlasmaComponents3.ToolTip.text: armed ? i18n("Click again to confirm") : tip
     PlasmaComponents3.ToolTip.visible: hovered && tip.length > 0
     // Cards show it faintly until hovered.
-    Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+    Behavior on opacity { Glide { quick: true } }
 
     onClicked: {
         if (!needsConfirm || armed) {

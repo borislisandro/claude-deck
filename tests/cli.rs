@@ -348,6 +348,21 @@ fn usage_limits_flow_from_the_status_line_and_reset_quietly_when_notifications_a
     assert!(line.starts_with("5h 100% (") && line.contains("7d 41% (2d 5h)"), "{line}");
     let state = env.json(&["watch", "--once"]);
     assert_eq!(state["usage"]["seven_day"]["used"], 41.2);
+
+    // A newer reading wakes a panel that is waiting on the state it already has.
+    let rev = state["rev"].as_u64().unwrap().to_string();
+    let fuller = serde_json::json!({"rate_limits": {
+        "seven_day": {"used_percentage": 42.0, "resets_at": now + 2 * 86_400 + 3600 * 5},
+    }});
+    statusline(&env, None, &fuller);
+    let start = Instant::now();
+    let woke = env.json(&["watch", "--once", "--since", &rev]);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "the panel was not woken"
+    );
+    assert_eq!(woke["usage"]["seven_day"]["used"], 42.0);
+    assert!(woke["rev"].as_u64().unwrap() > rev.parse().unwrap());
     assert_eq!(state["usage"]["five_hour"]["resets_at"], now + 1);
 
     // With a status line of your own, yours is what is shown, fed what Claude sent.

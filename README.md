@@ -48,6 +48,11 @@ send a prompt, or drag a session into another tab without opening the deck.
 
 <p align="center"><img src="docs/popup.svg" width="460" alt="The island's popup: sessions grouped by deck tab. Tab 1 holds two sessions, one needing you; tab 2's latest message is open with a box to prompt it"></p>
 
+**Talk to it from anywhere.** Press **Meta+Space** over a video, a game or another app, say
+what you want, and pause. A card drops out of the island with the critter listening, transcribes
+you locally, and starts a session on it in a tab of its own, in the project you named ("in claude
+deck, fix the flaky test…"). Whatever you were watching pauses while you talk and keeps going after.
+
 **And:** one "while you were away" summary after a game or fullscreen video · **Meta+Shift+C**
 jumps to whoever waited longest · quit at night and restore every conversation tomorrow ·
 optional pings to your phone through KDE Connect.
@@ -88,6 +93,7 @@ Plasma). Optional: `pw-play` for sounds, `kdeconnect-cli` for phone pings.
 git clone https://github.com/borislisandro/claude-deck
 cd claude-deck
 packaging/install.sh --add-to-panel   # builds into ~/.local/bin, installs the widget and shortcuts
+packaging/install.sh --voice          # optional: offline speech to text for Meta+Space (~1 GB)
 claude-deck doctor                    # checks that everything is in place
 ```
 
@@ -238,6 +244,39 @@ critters get an island of their own).
 </details>
 
 <details>
+<summary><b>Voice prompts (Meta+Space)</b></summary>
+
+Press **Meta+Space** anywhere and talk. It works whether the deck is open or not.
+
+1. A card drops out of the island: the critter waves hello, and a wave of bars spreads out from
+   the middle as you speak, so you can see it hears you. Anything playing (YouTube, Spotify,
+   anything with media controls) pauses.
+2. Pause for a little over a second when you're done, or press **Meta+Space** again to send at
+   once. The ✕ drops it.
+3. Whisper turns it into text on your machine (`small.en` takes about a second on a CPU), and a
+   new session starts on it, in its own tab, with the voice model: Sonnet unless you pick
+   another under **Voice model** in the widget's settings, or with `claude-deck voice model opus`.
+   The deck stays where it is, so your video keeps playing; the island shows the new critter.
+   If the deck was closed, it starts minimized.
+
+**Where it goes:** name a project and the session starts there: "in claude deck, …", "on my
+website, …". Names come from the picker's list (your Claude projects and `project_roots`), and
+Whisper is told them, so it spells them right. A short name like `api` or `docs` needs a
+pointer ("in api", "the docs project"), so "update the docs" stays a plain request. Name
+nothing and it starts in `voice.default_dir` (your home folder).
+
+**Setting it up:** `packaging/install.sh --voice` or `claude-deck voice setup` makes a private
+Python environment in `~/.local/share/claude-deck/voice` (with `uv` if you have it) holding
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper), and downloads the model into
+`~/.cache/huggingface`. Recording uses `parec` (or `pw-record`). Your voice never leaves the
+machine; only the transcribed prompt goes to Claude, like anything you type.
+
+While the deck is closed the island stays on the panel as a sleeping critter (turn that off in
+its settings): click it to open the deck, middle-click it to talk.
+
+</details>
+
+<details>
 <summary><b>Notifications: what you get and what you don't</b></summary>
 
 The deck tries to tell you what you need to know once, and then leave you alone.
@@ -299,6 +338,7 @@ after every session is closed.
 | anywhere | **Meta+C** | open / show / hide the deck |
 | anywhere | **Meta+Shift+C** | jump to the session waiting longest |
 | anywhere | **Meta+Alt+C** | open the island's popup |
+| anywhere | **Meta+Space** | talk to Claude: a new session on what you say (again: send now) |
 | deck | **F4** | new session in a new tab next to this one (picker; Enter keeps this folder) |
 | deck | Shift+F4 | new tab, same folder, no picker |
 | deck | **F5** / Shift+F5 | new session side by side (same folder / pick one) |
@@ -343,6 +383,10 @@ claude-deck restore [N]        # reopen a closed workspace, 0 = the last (skips 
 claude-deck workspaces         # list the last 10 closed workspaces
 claude-deck upgrade            # swap in a newly built binary; the deck and its sessions stay
 claude-deck quit               # save the workspace and close the deck
+claude-deck voice              # listen and start a session on what you say (Meta+Space)
+claude-deck voice setup        # install offline speech to text and its model
+claude-deck voice cancel       # stop listening
+claude-deck voice model [NAME] # show or set the voice model: sonnet, opus, haiku, a model id, or deck
 ```
 
 `claude-deck --help` lists everything else (activate, goto, peek, ack, tile, untile, close,
@@ -387,7 +431,21 @@ defaults and says so in its log.
   "sound_usage_reset": "/usr/share/sounds/freedesktop/stereo/service-login.oga",
   "color_tabs": true,
   "claude_args": ["--model", "opus"],
-  "project_roots": ["~/code"]
+  "project_roots": ["~/code"],
+  "voice": {
+    "model": "sonnet",
+    "claude_args": [],
+    "default_dir": "~",
+    "open_deck": false,
+    "stt_model": "small.en",
+    "language": "en",
+    "stt_device": "cpu",
+    "silence_ms": 1300,
+    "wait_s": 8,
+    "max_s": 90,
+    "pause_media": true,
+    "sounds": true
+  }
 }
 ```
 
@@ -401,6 +459,13 @@ defaults and says so in its log.
 | `color_tabs` | Tint the kitty tab of a session waiting on you. |
 | `claude_args` | Extra arguments for every `claude` the deck starts. |
 | `project_roots` | Folders whose subfolders the picker lists. |
+| `voice.model`, `voice.claude_args` | The model voice sessions use (`""`: the deck's default; also set from the widget's settings or `claude-deck voice model`) and extra `claude` arguments for them, such as `["--permission-mode", "acceptEdits"]`. |
+| `voice.default_dir` | Where a voice session starts when you don't name a project. |
+| `voice.open_deck` | Bring the deck to the front when a voice session starts (off: it starts in the background). |
+| `voice.stt_model`, `voice.language`, `voice.stt_device` | The Whisper model (`tiny.en` … `medium.en`, or `small`, `large-v3` for other languages), what you speak (`"auto"` to detect), and `cpu`, `cuda` or `auto`. Run `claude-deck voice setup` again after changing the model. |
+| `voice.stt_command` | Your own speech to text instead: a command printing the transcript, `"{wav}"` for the recording, e.g. `["whisper-cli", "-m", "~/models/ggml-base.en.bin", "-nt", "-f", "{wav}"]`. |
+| `voice.silence_ms`, `voice.wait_s`, `voice.max_s` | The pause that ends a prompt, how long it waits for you to start, the longest prompt. |
+| `voice.pause_media`, `voice.sounds` | Pause what plays while listening; chime when it starts listening and when the session starts (`sound_listen`, `sound_done`: a sound file, or `"deck:listen"` for the deck's own start chime). |
 
 **Kitty, for the deck only:** `~/.config/claude-deck/kitty.conf` is read after the deck's own
 settings, so it can override them.

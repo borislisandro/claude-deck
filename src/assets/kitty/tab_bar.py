@@ -59,6 +59,9 @@ def draw_title(data: dict) -> str:
     fmt = data['fmt']
     title = data.get('title', '')
     tab = get_boss().tab_for_id(data.get('tab_id', -1))
+    if tab is not None and any(getattr(w, 'user_vars', {}).get('deck_dialog') for w in tab):
+        # The deck's "close the deck?" dialog (see watcher.py).
+        return f'{fmt.fg._e3253d}⏻ {fmt.fg.tab}Close the deck?'
     windows = _state().get('windows', {})
     sessions = []
     if tab is not None:
