@@ -45,6 +45,11 @@ pub fn state_dir() -> PathBuf {
     env_dir("XDG_STATE_HOME", || home().join(".local/state")).join("claude-deck")
 }
 
+/// The rail's width as you last set it (dragging its edge, or `rail-width`).
+pub fn rail_file() -> PathBuf {
+    state_dir().join("rail.json")
+}
+
 pub fn workspace_file() -> PathBuf {
     state_dir().join("workspace.json")
 }
@@ -58,8 +63,17 @@ pub fn log_file() -> PathBuf {
     state_dir().join("daemon.log")
 }
 
+fn config_home() -> PathBuf {
+    env_dir("XDG_CONFIG_HOME", || home().join(".config"))
+}
+
 pub fn config_file() -> PathBuf {
-    env_dir("XDG_CONFIG_HOME", || home().join(".config")).join("claude-deck/config.json")
+    config_home().join("claude-deck/config.json")
+}
+
+/// The login autostart entry that starts the daemon in the background.
+pub fn autostart_file() -> PathBuf {
+    config_home().join("autostart/claude-deck.desktop")
 }
 
 pub fn self_exe() -> PathBuf {

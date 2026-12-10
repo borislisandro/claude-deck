@@ -135,6 +135,35 @@ function islandMode(o) {
     return "counts"
 }
 
+/// The room the island has in its panel: the panel's length less what each other
+/// widget there takes, and the gaps between them. A panel never shrinks or scrolls
+/// its widgets, so whatever goes past its end is cut off (the system tray, often):
+/// the island steps down before that happens. `others`: one { fill, min, pref,
+/// implicit, margins } per other visible widget, from its Layout hints. One that
+/// fills (a flexible spacer, a window title) gives way down to its minimum; any
+/// other keeps the width it asks for. `margins` (and `ownMargins`, the island's
+/// own) are the Layout margins around a widget, as Panel Colorizer sets them to
+/// space its islands out: the panel keeps that room free too.
+function panelRoom(length, spacing, others, ownMargins) {
+    let used = ownMargins || 0
+    for (const w of others) {
+        const min = Math.max(0, w.min || 0)
+        const pref = w.pref > 0 ? w.pref : (w.implicit || 0)
+        used += (w.fill ? min : Math.max(min, pref)) + (w.margins || 0)
+    }
+    return length - used - others.length * (spacing || 0)
+}
+
+/// The island's width budget (islandMode): the screen share's cap (px, 0 for
+/// none) and the panel's room (px, or null off a panel), whichever is smaller.
+/// A crowded panel still gets a positive budget, so the island collapses to its
+/// counts rather than dropping the budget altogether.
+function islandBudget(screenShare, room) {
+    if (room === null || room === undefined || !isFinite(room)) return screenShare
+    const r = Math.max(1, Math.floor(room))
+    return screenShare > 0 ? Math.min(screenShare, r) : r
+}
+
 /// The island's geometry, shared by its QML and islandMode's estimates.
 /// A status light's diameter.
 function lightSize(px) {

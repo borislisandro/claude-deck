@@ -58,6 +58,24 @@ fn background_shells_in(proc: &Path, pid: u32) -> Vec<String> {
     found.into_iter().map(|(_, c)| c).collect()
 }
 
+/// Which of the subagents `ids` of the conversation in `transcript` have finished, by
+/// the `finished` flag Claude writes into each agent's `<session>/subagents/agent-<id>.meta.json`
+/// when it hands its report back. A SubagentStop hook can go missing (an agent resumed with
+/// SendMessage, say); this file does not.
+pub fn finished_agents(transcript: &str, ids: &[String]) -> Vec<String> {
+    let path = Path::new(transcript);
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else { return vec![] };
+    let agents = dir.join(stem).join("subagents");
+    ids.iter()
+        .filter(|id| {
+            let meta = std::fs::read(agents.join(format!("agent-{id}.meta.json"))).ok();
+            meta.and_then(|m| serde_json::from_slice::<serde_json::Value>(&m).ok())
+                .is_some_and(|v| v.get("finished").and_then(serde_json::Value::as_bool) == Some(true))
+        })
+        .cloned()
+        .collect()
+}
+
 /// The command a Bash tool shell runs, from its NUL-separated command line, or None
 /// for any other process (an MCP server, a hook, the status line).
 pub fn tool_command(cmdline: &[u8]) -> Option<String> {
@@ -89,6 +107,20 @@ mod tests {
             cmd.replace('\'', "'\\''")
         );
         [b"/bin/bash".as_slice(), b"-c", script.as_bytes()].join(&0u8)
+    }
+
+    #[test]
+    fn an_agent_is_finished_when_its_meta_file_says_so() {
+        let dir = std::env::temp_dir().join(format!("claude-deck-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let agents = dir.join("conv").join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("agent-done.meta.json"), br#"{"requestShape":"foreground","finished":true}"#).unwrap();
+        std::fs::write(agents.join("agent-busy.meta.json"), br#"{"requestShape":"background"}"#).unwrap();
+        let ids: Vec<String> = ["done", "busy", "unknown"].map(String::from).to_vec();
+        let transcript = dir.join("conv.jsonl");
+        assert_eq!(finished_agents(transcript.to_str().unwrap(), &ids), vec!["done".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

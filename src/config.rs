@@ -12,7 +12,10 @@ pub struct Config {
     pub remind_after_min: u64,
     /// Push to your phone through KDE Connect after this many minutes unseen (0 = never).
     pub kdeconnect_after_min: u64,
-    /// Play a sound on needs-you / your-turn.
+    /// A short sound when a session needs you (a question, a plan to approve, a
+    /// permission) and when it finishes (your turn), each its own so you can tell them
+    /// apart without looking: "deck:question" and "deck:done" are the deck's own, any
+    /// other value a sound file. Never for a session you have on screen.
     pub sounds: bool,
     pub sound_needs_you: String,
     pub sound_your_turn: String,
@@ -27,10 +30,37 @@ pub struct Config {
     pub color_tabs: bool,
     /// Extra arguments for every `claude` started by the deck, e.g. ["--model", "opus"].
     pub claude_args: Vec<String>,
-    /// Folders whose subfolders show up in the project picker.
+    /// Folders whose subfolders show up in the project picker, beside the projects
+    /// Claude has been used in. None by default.
     pub project_roots: Vec<String>,
+    /// Keep running in the background when the deck closes (and from login, with the
+    /// autostart entry), so the island and Meta+Space are always ready. Off, the
+    /// daemon exits with the deck, as it used to.
+    pub keep_running: bool,
     /// Voice prompts (Meta+Space): see `Voice`.
     pub voice: Voice,
+    /// The session rail along the left of every deck tab: see `Rail`.
+    pub rail: Rail,
+}
+
+/// The session rail: a list of every workspace and session down the left edge of each
+/// deck tab, clickable, kept in place by the deck like a window manager would.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Rail {
+    /// Off: the deck is plain kitty tabs and splits, as before the rail.
+    pub enabled: bool,
+    /// Its width in columns (at least 8).
+    pub width: u16,
+    /// The island's pixel critters beside each session, and one for the whole deck in
+    /// the header (kitty's graphics). Off: state glyphs instead.
+    pub critters: bool,
+}
+
+impl Default for Rail {
+    fn default() -> Self {
+        Rail { enabled: true, width: 28, critters: true }
+    }
 }
 
 /// Voice prompts: press Meta+Space anywhere, say what you want, and a new deck
@@ -57,6 +87,10 @@ pub struct Voice {
     /// Your own speech to text instead: a command whose output is the transcript, with
     /// "{wav}" standing for the recording (16 kHz mono WAV).
     pub stt_command: Vec<String>,
+    /// The daemon keeps the Whisper model loaded between prompts (about half a gigabyte
+    /// of memory for small.en), so a prompt is transcribed the moment you stop talking.
+    /// Off, each prompt loads the model while you talk.
+    pub keep_loaded: bool,
     /// A pause this long (ms) ends what you're saying.
     pub silence_ms: u64,
     /// Stop listening if you haven't started talking after this many seconds.
@@ -83,12 +117,13 @@ impl Default for Voice {
             language: "en".into(),
             stt_device: "cpu".into(),
             stt_command: vec![],
+            keep_loaded: true,
             silence_ms: 1300,
             wait_s: 8,
             max_s: 90,
             pause_media: true,
             sounds: true,
-            sound_listen: crate::voice::BUILTIN_LISTEN.into(),
+            sound_listen: crate::sounds::LISTEN.into(),
             sound_done: "/usr/share/sounds/ocean/stereo/outcome-success.oga".into(),
         }
     }
@@ -100,16 +135,18 @@ impl Default for Config {
             notify: true,
             remind_after_min: 5,
             kdeconnect_after_min: 0,
-            sounds: false,
-            sound_needs_you: "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga".into(),
-            sound_your_turn: "/usr/share/sounds/freedesktop/stereo/complete.oga".into(),
+            sounds: true,
+            sound_needs_you: crate::sounds::QUESTION.into(),
+            sound_your_turn: crate::sounds::DONE.into(),
             notify_usage_reset: true,
             usage_reset_min_percent: 80,
             sound_usage_reset: "/usr/share/sounds/freedesktop/stereo/service-login.oga".into(),
             color_tabs: true,
             claude_args: vec![],
-            project_roots: vec!["~/Documents/Github".into()],
+            project_roots: vec![],
+            keep_running: true,
             voice: Voice::default(),
+            rail: Rail::default(),
         }
     }
 }
@@ -201,9 +238,13 @@ mod tests {
         assert_eq!(c.claude_args, vec!["--model", "opus"]);
         assert!(c.notify && c.color_tabs);
         assert_eq!((c.remind_after_min, c.kdeconnect_after_min), (5, 0));
-        assert_eq!(c.project_roots, vec!["~/Documents/Github"]);
+        assert!(c.project_roots.is_empty(), "no folder of anyone's in particular");
         assert!(c.notify_usage_reset);
         assert_eq!(c.usage_reset_min_percent, 80);
+        assert!(c.keep_running && c.voice.keep_loaded, "ready in the background by default");
+        let d = Config::default();
+        assert!(d.sounds, "a session finishing or asking is heard by default");
+        assert_ne!(d.sound_needs_you, d.sound_your_turn, "and the two sound different");
         assert!(Config::parse("{}").is_ok());
     }
 

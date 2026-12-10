@@ -38,9 +38,9 @@ PlasmaCore.ToolTipArea {
     implicitWidth: chevron.width + gap + (showUsage ? gauges.width : divider.width)
     implicitHeight: px * 8
 
-    mainText: button.open ? i18n("Close the session list") : i18n("Show sessions")
-    subText: !deckRoot.running ? ""
-        : [deckRoot.deck.summary].concat(Logic.usageLines(meters)).filter(l => l.length > 0).join("\n")
+    mainText: button.open ? i18n("Close the session list") : deckRoot.running ? i18n("Show sessions") : i18n("More")
+    subText: [deckRoot.running ? deckRoot.deck.summary : ""].concat(Logic.usageLines(meters))
+        .filter(l => l.length > 0).join("\n")
     textFormat: Text.PlainText
     location: Plasmoid.location
 

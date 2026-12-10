@@ -45,6 +45,20 @@ impl Side {
     }
 }
 
+/// A kitty tab as the watcher reports it: its panes in reading order, and the rail(s)
+/// down its left edge, apart.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct TabInfo {
+    pub id: u64,
+    #[serde(default)]
+    pub windows: Vec<u64>,
+    #[serde(default)]
+    pub rails: Vec<u64>,
+    /// Zoomed (F8): one pane shown full size, its rail and the others hidden.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zoomed: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -55,8 +69,18 @@ pub enum Request {
     Exited { sid: String, code: Option<i32> },
     Focus { kitty_window: u64, focused: bool },
     Closed { kitty_window: u64 },
-    /// Every kitty pane in on-screen order (from the watcher).
-    Order { windows: Vec<u64> },
+    /// Every kitty pane in on-screen order (from the watcher), and every tab with its
+    /// panes and its rail (absent from an older watcher).
+    Order {
+        windows: Vec<u64>,
+        #[serde(default)]
+        tabs: Vec<TabInfo>,
+        /// Each pane's title, as Claude sets it: the conversation's topic, without the
+        /// spinner in front ("Fix the login redirect").
+        #[serde(default)]
+        /// Keyed by the pane's id, as a string (JSON keys are).
+        titles: std::collections::BTreeMap<String, String>,
+    },
     /// The `rate_limits` of a session's status line (from `claude-deck statusline`).
     Usage { limits: Value },
 
@@ -72,7 +96,47 @@ pub enum Request {
     // Actions, from the keyboard, the panel or notifications.
     Open { cwd: Option<String> },
     Toggle,
-    New { cwd: Option<String>, placement: Placement, pick: bool },
+    /// `near_last`: beside (and in the folder of) the session you were last in, for
+    /// the rail's keys, where the focused pane is the rail.
+    New {
+        cwd: Option<String>,
+        placement: Placement,
+        pick: bool,
+        #[serde(default)]
+        near_last: bool,
+    },
+    /// Move keyboard focus to the rail of the tab you're in.
+    RailFocus,
+    /// Narrow the rails to their glyphs and numbers, or back.
+    RailCompact,
+    /// Set the rails' width: `width` columns, or `delta` more (or fewer); `reset` goes
+    /// back to the config's. Kept across restarts.
+    RailWidth {
+        #[serde(default)]
+        width: Option<u16>,
+        #[serde(default)]
+        delta: Option<i16>,
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Lay out the sessions of the tab you're in: a preset (columns, rows, grid, main),
+    /// `next` for the one after the last, or `equalize`.
+    Layout { name: String },
+    /// Move a session (by default the one you were last in) into workspace N (1-based,
+    /// as the header and the rail number them); 0 or past the last: a tab of its own.
+    MoveTo {
+        #[serde(default)]
+        sid: Option<String>,
+        /// A pane by its kitty window instead (any pane; the rail means the session you
+        /// were last in).
+        #[serde(default)]
+        window: Option<u64>,
+        workspace: u32,
+    },
+    /// Move the workspace you're in out into a window of its own (another monitor).
+    PopOut,
+    /// Go to workspace N (1-based): the session there you were last in, else its first pane.
+    GotoWorkspace { n: u32 },
     Activate { sid: String, raise: bool },
     Goto { index: u32 },
     /// `uuid` is the deck's KWin window id, known to the panel; it enables the
@@ -107,7 +171,9 @@ pub enum Request {
         index: usize,
     },
     /// A session in a new tab, in `cwd`, that starts on `prompt` (a voice prompt), with
-    /// extra `claude` arguments. `raise`: bring the deck to the front.
+    /// extra `claude` arguments. `raise`: bring the deck to the front (otherwise it
+    /// opens in the background, minimized if the deck had to be started). `sid`: the
+    /// session's id, chosen by the caller so it can point at the session later.
     Launch {
         cwd: String,
         prompt: String,
@@ -115,8 +181,22 @@ pub enum Request {
         args: Vec<String>,
         #[serde(default)]
         raise: bool,
+        #[serde(default)]
+        sid: Option<String>,
     },
+    /// Close the deck and its sessions. A daemon that keeps running stays, ready.
     Quit,
+    /// Ask first, as the deck's own close button does, then close it.
+    AskQuit,
+    /// Close the deck, and stop the daemon too.
+    Stop,
+
+    // Speech to text for voice prompts, from the Whisper model the daemon keeps loaded.
+    /// Load the model now (if it isn't), so it's ready when the prompt ends. An error
+    /// when the daemon doesn't keep it loaded: the voice prompt loads its own.
+    SttWarm { model: String, language: String, device: String },
+    /// Transcribe a recording (a 16 kHz mono WAV file); answers `{"text": …}`.
+    Transcribe { wav: String, hint: String, model: String, language: String, device: String },
 }
 
 pub fn connect(timeout: Duration) -> Result<UnixStream> {
@@ -162,7 +242,20 @@ mod tests {
         assert!(matches!(parse(json!({"op": "focus", "kitty_window": 3, "focused": true})), Request::Focus { kitty_window: 3, focused: true }));
         assert!(matches!(parse(json!({"op": "closed", "kitty_window": 4})), Request::Closed { kitty_window: 4 }));
         match parse(json!({"op": "order", "windows": [3, 1, 2]})) {
-            Request::Order { windows } => assert_eq!(windows, vec![3, 1, 2]),
+            Request::Order { windows, tabs, titles } => {
+                assert_eq!(windows, vec![3, 1, 2]);
+                assert!(tabs.is_empty(), "an older watcher sends no tabs");
+                assert!(titles.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        let msg = json!({"op": "order", "windows": [3, 1], "tabs": [{"id": 7, "windows": [3], "rails": [9]}, {"id": 8, "windows": [1], "rails": []}], "titles": {"3": "Fix the login"}});
+        match parse(msg) {
+            Request::Order { tabs, titles, .. } => {
+                assert_eq!(titles.get("3").map(String::as_str), Some("Fix the login"));
+                assert_eq!(tabs[0], TabInfo { id: 7, windows: vec![3], rails: vec![9], zoomed: false });
+                assert_eq!(tabs[1].rails, Vec::<u64>::new());
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -171,7 +264,14 @@ mod tests {
     fn requests_round_trip() {
         let reqs = [
             Request::Watch { since: 42 },
-            Request::New { cwd: Some("/p".into()), placement: Placement::Hsplit, pick: true },
+            Request::New { cwd: Some("/p".into()), placement: Placement::Hsplit, pick: true, near_last: false },
+            Request::RailFocus,
+            Request::RailCompact,
+            Request::RailWidth { width: Some(40), delta: None, reset: false },
+            Request::Layout { name: "grid".into() },
+            Request::MoveTo { sid: None, window: Some(4), workspace: 2 },
+            Request::PopOut,
+            Request::GotoWorkspace { n: 1 },
             Request::Place { sid: "s".into(), next_to: Some(9), side: Some(Side::Top) },
             Request::Close { sid: "s".into(), force: true },
             Request::Peek { sid: "s".into(), uuid: None },
@@ -182,8 +282,19 @@ mod tests {
                 prompt: "fix it".into(),
                 args: vec!["--model".into(), "sonnet".into()],
                 raise: false,
+                sid: Some("abc".into()),
             },
             Request::Quit,
+            Request::AskQuit,
+            Request::Stop,
+            Request::SttWarm { model: "small.en".into(), language: "en".into(), device: "cpu".into() },
+            Request::Transcribe {
+                wav: "/r/v.wav".into(),
+                hint: "Claude Deck".into(),
+                model: "small.en".into(),
+                language: "en".into(),
+                device: "cpu".into(),
+            },
         ];
         for r in reqs {
             let text = serde_json::to_string(&r).unwrap();
@@ -192,6 +303,13 @@ mod tests {
         }
         assert_eq!(serde_json::to_value(Request::Unpeek).unwrap(), json!({"op": "unpeek"}));
         assert_eq!(serde_json::to_value(Placement::Vsplit).unwrap(), json!("vsplit"));
+    }
+
+    #[test]
+    fn an_older_launch_still_parses() {
+        // From a voice process of the previous version, during an upgrade.
+        let r = parse(json!({"op": "launch", "cwd": "/p", "prompt": "hi"}));
+        assert!(matches!(r, Request::Launch { raise: false, sid: None, .. }));
     }
 
     #[test]

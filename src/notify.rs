@@ -277,25 +277,61 @@ pub fn usage_reset(summary: String, body: String) {
     });
 }
 
-/// Sounds closer together than this are one sound: a handful of sessions finishing in
-/// the same second should not be a burst of chimes.
+/// The same sound closer together than this is one sound: a handful of sessions
+/// finishing in the same second should not be a burst of chimes. Each sound keeps its
+/// own clock, so a question right after a finish still gets its own.
 const SOUND_GAP: Duration = Duration::from_millis(2500);
-static LAST_SOUND: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_SOUND: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
-pub fn sound(path: &str) {
-    if path.is_empty() {
+/// Whether `setting` may play now (and if so, it is counted as played).
+fn sound_due(setting: &str, now: Instant) -> bool {
+    let mut last = LAST_SOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(HashMap::new);
+    if last.get(setting).is_some_and(|t| now.duration_since(*t) < SOUND_GAP) {
+        return false;
+    }
+    last.insert(setting.to_string(), now);
+    true
+}
+
+/// Play a `sound_*` setting: one of the deck's own ("deck:question") or a file. Not
+/// while Plasma's Do Not Disturb is on: it holds the notifications back, and a sound
+/// would give away what they hide (in a meeting, on a shared screen).
+pub fn sound(setting: &str) {
+    let Some(path) = crate::sounds::file(setting) else { return };
+    if !sound_due(setting, Instant::now()) {
         return;
     }
-    {
-        let mut last = LAST_SOUND.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < SOUND_GAP) {
+    // Asking takes a D-Bus round trip: not on the caller's thread.
+    std::thread::spawn(move || {
+        if do_not_disturb() {
             return;
         }
-        *last = Some(Instant::now());
-    }
-    let mut c = Command::new("pw-play");
-    c.arg(path);
-    spawn_reaped(c);
+        let mut c = Command::new("pw-play");
+        c.arg(path);
+        spawn_reaped(c);
+    });
+}
+
+/// Whether the notification server holds notifications back (Plasma's Do Not Disturb,
+/// or a fullscreen app it lets inhibit them). No answer: no.
+fn do_not_disturb() -> bool {
+    Command::new("gdbus")
+        .args([
+            "call", "--session", "--timeout", "1", "--dest", "org.freedesktop.Notifications",
+            "--object-path", "/org/freedesktop/Notifications",
+            "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.Notifications", "Inhibited",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| inhibited(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// gdbus's answer to the `Inhibited` property: "(<true>,)" or "(<false>,)".
+fn inhibited(answer: &str) -> bool {
+    answer.contains("<true>")
 }
 
 /// Ping every reachable KDE Connect device.
@@ -322,6 +358,22 @@ mod tests {
         s.status = status;
         s.since = crate::now_ms();
         s
+    }
+
+    #[test]
+    fn do_not_disturb_is_read_from_gdbus() {
+        assert!(inhibited("(<true>,)\n"));
+        assert!(!inhibited("(<false>,)\n"));
+        assert!(!inhibited(""), "no answer: sounds play");
+    }
+
+    #[test]
+    fn each_sound_keeps_its_own_gap() {
+        let t = Instant::now();
+        assert!(sound_due("test:a", t));
+        assert!(!sound_due("test:a", t + Duration::from_millis(800)), "a burst is one sound");
+        assert!(sound_due("test:b", t + Duration::from_millis(800)), "another sound is not held back");
+        assert!(sound_due("test:a", t + Duration::from_millis(2600)));
     }
 
     #[test]

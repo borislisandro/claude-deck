@@ -366,10 +366,13 @@ def mono_lines(x, y, lines, size=12.5, lh=19):
 
 
 def deck_svg():
-    """The deck: a kitty window, its tab bar, and a tab split into two sessions."""
-    W, H = 980, 520
-    title_h, bar_h = 36, 28
-    cw = 12.5 * 0.6  # a monospace cell
+    """The deck: a kitty window with the session rail down its left, and the workspace
+    you're in split into two sessions, each pane under its header."""
+    W, H = 1000, 560
+    title_h = 36
+    cw, lh, fs = 12.5 * 0.6, 19, 12.5  # a monospace cell, a line
+    ACC, EDGE, LABEL = '#e3253d', '#5a4c4e', '#c8b8ba'
+    Y, G, R = COLORS['needs_you'], COLORS['working'], COLORS['your_turn']
     out = [f'<rect width="{W}" height="{H}" rx="12" fill="#1a1415"/>',
            f'<path d="M0 12a12 12 0 0 1 12-12h{W - 24}a12 12 0 0 1 12 12v{title_h - 12}H0z" fill="#2a2224"/>',
            icon(12, 7, 22),
@@ -377,71 +380,126 @@ def deck_svg():
     for i, glyph in enumerate(['M0 0h10', 'M0 0h10v10h-10z', 'M0 0l10 10M10 0l-10 10']):
         bx = W - 76 + i * 24
         out.append(f'<path transform="translate({bx},{13 if i else 18})" d="{glyph}" stroke="{DIM}" stroke-width="1.5" fill="none"/>')
-    out.append(f'<rect y="{title_h}" width="{W}" height="{bar_h}" fill="#150f10"/>')
-    Y, G, R = COLORS['needs_you'], COLORS['working'], COLORS['your_turn']
-    tabs = [
-        (True, None, [('◆', Y), ('●', G), (' 1 api +1', '#ffffff', ' font-weight="700"'), (' · Opus 5.5', DIM), (' 2m', Y)]),
-        (False, '#4a141b', [('●', R), (' 3 docs', FG), (' · Sonnet 5.5', DIM), (' 4m', R)]),
-        (False, None, [('○', SEEN), (' 4 infra', FG), (' · Opus 5.5', DIM)]),
-        (False, None, [('●', G), (' 5 ml-pipeline', FG), (' · Sonnet 5.5', DIM)]),
-    ]
-    tx = 0
-    for active, tint, segs in tabs:
-        n = sum(len(t[0]) for t in segs)
-        w = n * cw + 28
-        bg = '#3a2c2f' if active else tint
-        if bg:
-            out.append(f'<rect x="{tx}" y="{title_h}" width="{w}" height="{bar_h}" fill="{bg}"/>')
-        out.append(f'<text x="{tx + 14}" y="{title_h + 18.5}" font-family="{MONO}" font-size="12.5" xml:space="preserve">{spans(segs)}</text>')
-        tx += w
-        out.append(f'<rect x="{tx}" y="{title_h + 7}" width="1" height="{bar_h - 14}" fill="#ffffff" fill-opacity="0.12"/>')
-    top = title_h + bar_h
-    mid = W / 2
-    out.append(f'<rect x="{mid}" y="{top}" width="1" height="{H - top}" fill="#3a2f31"/>')
-    # Left: blocked on a permission prompt.
-    lx, ly = 18, top + 30
+
+    def text(x, y, segs, size=fs):
+        return f'<text x="{x}" y="{y}" font-family="{MONO}" font-size="{size}" xml:space="preserve">{spans(segs)}</text>'
+
+    # ---- The rail: 34 columns down the left.
+    top = title_h
+    rail_w = 34 * cw + 12
+    x0 = 10
+    out.append(f'<rect x="0" y="{top}" width="{rail_w}" height="{H - top - 12}" fill="#1d1617"/>')
+    # Its pane header, as kitty draws it.
+    out.append(f'<rect x="0" y="{top}" width="{rail_w}" height="{lh + 4}" fill="#2a2224"/>')
+    out.append(text(x0, top + 15, [('✻', ACC), (' sessions', FG)]))
+    y = top + lh + 10
+    out.append(draw('standing', 3, ACC, 0).svg(x0, y + 2))
+    out.append(text(x0 + 46, y + 14, [('CLAUDE DECK', ACC, ' font-weight="700"')]))
+    out.append(text(x0 + 46, y + 14 + lh, [('5-hour ', DIM), ('77% left', G, ' font-weight="700"')]))
+    out.append(text(x0 + 46, y + 14 + 2 * lh, [('Weekly ', DIM), ('41% left', Y, ' font-weight="700"')]))
+    for i, r in enumerate(('↻ 2h 10m', '↻ 3d 2h')):
+        out.append(f'<text x="{rail_w - 12}" y="{y + 14 + (i + 1) * lh}" text-anchor="end" font-family="{MONO}" font-size="{fs}" fill="{DIM}">{r}</text>')
+    y += 3 * lh + 6
+    out.append(f'<rect x="{x0}" y="{y}" width="{rail_w - 2 * x0}" height="1" fill="{DIM}" fill-opacity="0.5"/>')
+    y += 14
+
+    def box(y, title, here, cards):
+        """A workspace: its name in the top edge, a card per session (critter, light,
+        name in the state's color, wait; then what it's doing)."""
+        bx, bw = x0, rail_w - 2 * x0
+        h = len(cards) * 2 * lh + 16
+        out.append(f'<rect x="{bx}" y="{y}" width="{bw}" height="{h}" rx="6" fill="none" stroke="{ACC if here else EDGE}" stroke-width="{1.6 if here else 1.2}"/>')
+        tw = len(title) * cw + 12
+        out.append(f'<rect x="{bx + 10}" y="{y - 6}" width="{tw}" height="12" fill="#1d1617"/>')
+        out.append(text(bx + 16, y + 4, title_segs(title, here)))
+        cy = y + 12
+        for mood, status, seen, name, wait, detail, focused in cards:
+            color = COLORS[status] if not seen else SEEN
+            name_color = LABEL if seen else color
+            if focused:
+                out.append(f'<rect x="{bx}" y="{cy}" width="3" height="{2 * lh - 4}" fill="{ACC}"/>')
+            out.append(draw(mood, 2, color, 1).svg(bx + 8, cy + 6))
+            glyph = {'working': '●', 'needs_you': '◆', 'your_turn': '○' if seen else '●'}[status]
+            weight = ' font-weight="700"' if focused else ''
+            out.append(text(bx + 40, cy + 14, [(glyph + ' ', color), (name, name_color, weight)]))
+            if wait:
+                out.append(f'<text x="{bx + bw - 8}" y="{cy + 14}" text-anchor="end" font-family="{MONO}" font-size="{fs}" fill="{color}">{wait}</text>')
+            out.append(text(bx + 40 + 2 * cw, cy + 14 + lh, [(detail, DIM)]))
+            cy += 2 * lh
+        return y + h + 22
+
+    def title_segs(title, here):
+        num, _, name = title.partition(' ')
+        if title.startswith('Session group'):
+            return [(title, FG, ' font-weight="700"')]
+        return [(num + ' ', ACC if here else DIM), (name, FG, ' font-weight="700"')]
+
+    y = box(y, '1 api', True, [
+        ('thinking', 'needs_you', False, 'Deploy flag', '2m', 'Wants to: deploy', True),
+        ('running', 'working', False, 'Checkout pricing', '', 'Running npm test', False),
+    ])
+    y = box(y, '2 docs', False, [
+        ('resting', 'your_turn', False, 'API reference', '4m', '⎇ main · Sonnet 5.5', False),
+    ])
+    y = box(y, 'Session group 3', False, [
+        ('resting', 'your_turn', True, 'infra', '', 'Terraform plan', False),
+        ('running', 'working', False, 'ml-pipeline', '', 'Training run', False),
+    ])
+    out.append(text(x0, H - 44, [('F4', ACC), (' new  ', DIM), ('F5', ACC), (' split', DIM)]))
+    out.append(text(x0, H - 44 + lh, [('drag', ACC), (' move  ', DIM), ('F1', ACC), (' find', DIM)]))
+
+    # ---- The workspace: two panes, each under its header.
+    left = rail_w + 6
+    mid = left + (W - left) / 2
+    out.append(f'<rect x="{rail_w + 2}" y="{top}" width="1" height="{H - top - 12}" fill="#3a2f31"/>')
+    out.append(f'<rect x="{mid}" y="{top}" width="1" height="{H - top - 12}" fill="#3a2f31"/>')
+    for x, w, segs, state in (
+        (left, mid - left, [('◆ ', Y), ('1 api · Deploy flag', FG, ' font-weight="700"')], ('needs you 2m', Y)),
+        (mid + 1, W - mid - 1, [('● ', G), ('2 api · Checkout pricing', FG), ('  ⎇ main', DIM)], ('working', G)),
+    ):
+        out.append(f'<rect x="{x}" y="{top}" width="{w}" height="{lh + 4}" fill="#2a2224"/>')
+        out.append(text(x + 8, top + 15, segs))
+        out.append(f'<text x="{x + w - 8}" y="{top + 15}" text-anchor="end" font-family="{MONO}" font-size="{fs}" fill="{state[1]}">{state[0]}</text>')
+    lx, ly = left + 12, top + lh + 30
     out.append(mono_lines(lx, ly, [
-        [('> ', DIM), ('Put the new rate limiter behind a feature flag', FG)],
+        [('> ', DIM), ('Put the rate limiter behind a flag', FG)],
         '',
         [('● ', G), ('Update', FG, ' font-weight="700"'), ('(src/limiter.rs)', FG)],
-        [('  ⎿  Updated src/limiter.rs with 42 additions', DIM)],
+        [('  ⎿  42 additions', DIM)],
         [('● ', G), ('Bash', FG, ' font-weight="700"'), ('(cargo test limiter)', FG)],
-        [('  ⎿  test result: ok. 18 passed; 0 failed', DIM)],
+        [('  ⎿  18 passed; 0 failed', DIM)],
         [('● ', Y), ('Bash', FG, ' font-weight="700"'), ('(make deploy-staging)', FG)],
     ]))
-    by = ly + 7 * 19 - 4
-    out.append(f'<rect x="{lx - 6}" y="{by}" width="{mid - 2 * lx + 12}" height="{8 * 19 + 14}" rx="6" fill="none" stroke="{Y}" stroke-opacity="0.7" shape-rendering="geometricPrecision"/>')
+    by = ly + 7 * lh - 4
+    out.append(f'<rect x="{lx - 6}" y="{by}" width="{mid - lx - 8}" height="{8 * lh + 14}" rx="6" fill="none" stroke="{Y}" stroke-opacity="0.7"/>')
     out.append(mono_lines(lx + 6, by + 24, [
         [('Bash command', Y, ' font-weight="700"')],
         [('  make deploy-staging', FG)],
-        [('  Deploy the flagged build to staging', DIM)],
+        [('  Deploy the flagged build', DIM)],
         '',
         [('Do you want to proceed?', FG)],
         [('> 1. Yes', Y, ' font-weight="700"')],
-        [('  2. Yes, and don’t ask again this session', FG)],
+        [('  2. Yes, and don’t ask again', FG)],
         [('  3. No, and tell Claude what to do', FG)],
     ]))
-    # Right: still working, its own model and branch.
-    rx = mid + 18
+    rx = mid + 14
     out.append(mono_lines(rx, ly, [
-        [('> ', DIM), ('Wire the checkout page to the pricing API', FG)],
+        [('> ', DIM), ('Wire checkout to the pricing API', FG)],
         '',
         [('● ', G), ('Read', FG, ' font-weight="700"'), ('(src/pages/Checkout.tsx)', FG)],
         [('  ⎿  Read 214 lines', DIM)],
         [('● ', G), ('Update', FG, ' font-weight="700"'), ('(src/pages/Checkout.tsx)', FG)],
-        [('  ⎿  Updated with 31 additions and 12 removals', DIM)],
+        [('  ⎿  31 additions, 12 removals', DIM)],
         [('● ', G), ('Bash', FG, ' font-weight="700"'), ('(npm test -- checkout)', FG)],
         [('  ⎿  Running…', DIM)],
         '',
         [('✻ Wiring… ', ORANGE), ('(esc to interrupt)', DIM)],
     ]))
     py = H - 78
-    out.append(f'<rect x="{rx - 6}" y="{py}" width="{W - rx - 12}" height="30" rx="6" fill="none" stroke="{FAINT}" shape-rendering="geometricPrecision"/>')
+    out.append(f'<rect x="{rx - 6}" y="{py}" width="{W - rx - 12}" height="30" rx="6" fill="none" stroke="{FAINT}"/>')
     out.append(mono_lines(rx + 6, py + 20, [[('> ', DIM)]]))
     out.append(f'<rect x="{rx + 6 + 2 * cw}" y="{py + 8}" width="{cw}" height="15" fill="{FG}" fill-opacity="0.8"/>')
-    for x in (lx, rx):
-        out.append(mono_lines(x, H - 22, [[('5h 23% (2h 10m) · 7d 41% (3d 2h)', DIM)]], 11.5))
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="The deck: a kitty window with tabs whose titles show each tab's sessions. The first tab is split: on the left Claude waits for permission to deploy, on the right another session is still working">
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="The deck: a kitty window with the session rail down its left, listing each workspace as a box of session cards colored by state, with the usage limits at its top. The workspace you're in is split: on the left Claude waits for permission to deploy, on the right another session is still working">
 {chr(10).join(out)}
 </svg>
 '''

@@ -13,7 +13,7 @@
       <default>5</default>
     </entry>
     <entry name="maxScreenShare" type="Int">
-      <label>How much of its screen's width the island may take, in percent (0: no limit)</label>
+      <label>How much of its screen's width the island may take, in percent (0: no cap; it never takes more than its panel has left)</label>
       <default>20</default>
     </entry>
     <entry name="showElapsed" type="Bool">

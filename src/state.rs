@@ -70,6 +70,9 @@ pub struct Session {
     /// The same, for people ("Sonnet 5.5").
     #[serde(default)]
     pub model: Option<String>,
+    /// What the conversation is about, as Claude titles its pane ("Fix the login").
+    #[serde(default)]
+    pub title: Option<String>,
     /// The kitty tab holding this session's pane, and that tab's 1-based position.
     #[serde(default)]
     pub tab: Option<u64>,
@@ -77,7 +80,8 @@ pub struct Session {
     pub tab_index: Option<u32>,
     /// What the pending "needs you" is about (a tool name). Lets events from other
     /// work going on at the same time (a background subagent) leave it alone.
-    #[serde(skip)]
+    /// Serialized so an `upgrade` hands it over with the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_tool: Option<String>,
     /// The claude process behind the session, as its hooks report it.
     #[serde(default)]
@@ -94,7 +98,7 @@ pub struct Session {
     #[serde(default)]
     pub bg_done: Option<u64>,
     /// What each Agent call is about, until its SubagentStart names the agent.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     agent_queue: std::collections::VecDeque<String>,
 }
 
@@ -150,6 +154,11 @@ pub struct Store {
     pub rev: u64,
     /// The kitty window that has keyboard focus inside a focused OS window.
     pub focused_window: Option<u64>,
+    /// The session pane focused last. Stays when focus moves to the rail, so the rail's
+    /// keys (F5: split beside it) know which session they mean.
+    pub last_session_window: Option<u64>,
+    /// Every kitty tab, left to right, with its panes and its rail (from the watcher).
+    pub tabs: Vec<crate::proto::TabInfo>,
     /// While the panel is peeking, focus changes inside kitty are not the user looking.
     pub peeking: bool,
     /// When the current peek started (unix ms); a peek nobody ended expires.
@@ -294,6 +303,17 @@ impl Store {
         !self.peeking && self.focused_window.is_some()
     }
 
+    /// The deck closed while the daemon stays in the background: every session, its
+    /// pane order and focus go with it. The revision keeps counting up, so the panel's
+    /// long poll sees the change.
+    pub fn deck_closed(&mut self) -> Vec<String> {
+        let sids = self.sessions.iter().map(|s| s.sid.clone()).collect();
+        let rev = self.rev;
+        *self = Store::default();
+        self.rev = rev + 1;
+        sids
+    }
+
     /// A session pane started (from `run-session`). Re-registering an existing sid
     /// (resume after an exit) keeps its place in the order.
     pub fn register(&mut self, sid: &str, kitty_window: Option<u64>, cwd: &str, now: u64) {
@@ -332,6 +352,7 @@ impl Store {
             last_event: now,
             model_id: None,
             model: None,
+            title: None,
             tab: None,
             tab_index: None,
             pending_tool: None,
@@ -411,6 +432,28 @@ impl Store {
     }
 
     /// kitty reported the on-screen order of its panes. True if the island order changed.
+    /// Take in the panes' titles (topics); true if a session's changed. A title that
+    /// says nothing (empty, "claude", the project's own name) leaves none.
+    pub fn set_titles(&mut self, titles: &std::collections::BTreeMap<String, String>) -> bool {
+        let mut changed = false;
+        for s in &mut self.sessions {
+            let Some(raw) = s.kitty_window.and_then(|w| titles.get(&w.to_string())) else { continue };
+            // Without the spinner or mark Claude puts in front ("✳ Fix the login").
+            let t = raw.trim_start_matches(|c: char| !(c.is_alphanumeric() || "([{\"'#@./~_-".contains(c))).trim();
+            let lower = t.to_lowercase();
+            let says_nothing = t.is_empty() || matches!(lower.as_str(), "claude" | "claude code") || lower == s.project.to_lowercase();
+            let title = (!says_nothing).then(|| t.to_string());
+            if s.title != title {
+                s.title = title;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rev += 1;
+        }
+        changed
+    }
+
     pub fn set_order(&mut self, windows: Vec<u64>) -> bool {
         if self.order == windows {
             return false;
@@ -743,6 +786,17 @@ impl Store {
         (changed, None)
     }
 
+    /// Forget background agents that are known to have finished (see
+    /// [`crate::procs::finished_agents`]) although no SubagentStop said so.
+    pub fn forget_agents(&mut self, sid: &str, ids: &[String]) {
+        let Some(s) = self.get_mut(sid) else { return };
+        let before = s.bg_agents.len();
+        s.bg_agents.retain(|a| !ids.contains(&a.id));
+        if s.bg_agents.len() != before {
+            self.rev += 1;
+        }
+    }
+
     fn set_pending(&mut self, sid: &str, tool: &str) {
         if let Some(s) = self.get_mut(sid) {
             s.pending_tool = Some(tool.to_string());
@@ -808,6 +862,9 @@ impl Store {
     pub fn focus_changed(&mut self, win: u64, focused: bool) {
         if focused {
             self.focused_window = Some(win);
+            if self.by_window(win).is_some() {
+                self.last_session_window = Some(win);
+            }
             if !self.peeking {
                 self.ack_window(win);
             }
@@ -838,8 +895,52 @@ impl Store {
         true
     }
 
+    /// The session pane the rail's keys act on: the focused one, else the one focused
+    /// last (focus is on the rail), else the first of the tab the rail is in.
+    pub fn near_session_window(&self) -> Option<u64> {
+        let open = |w: &u64| self.by_window(*w).is_some();
+        if let Some(w) = self.focused_window.filter(open) {
+            return Some(w);
+        }
+        if let Some(w) = self.last_session_window.filter(open) {
+            return Some(w);
+        }
+        let rail = self.focused_window?;
+        let tab = self.tabs.iter().find(|t| t.rails.contains(&rail))?;
+        tab.windows.iter().copied().find(open)
+    }
+
+    /// The tab holding `win` (a pane or a rail), and its 0-based place.
+    pub fn tab_of(&self, win: u64) -> Option<(usize, &crate::proto::TabInfo)> {
+        self.tabs.iter().enumerate().find(|(_, t)| t.windows.contains(&win) || t.rails.contains(&win))
+    }
+
+    /// Where moving pane `win` into workspace `n` (1-based) puts it: beside that
+    /// workspace's first pane, in a tab of its own (None: `n` is 0 or past the last), or
+    /// nowhere (Err: it's there already).
+    pub fn move_target(&self, win: u64, n: u32) -> Result<Option<u64>, ()> {
+        let Some(tab) = (n as usize).checked_sub(1).and_then(|i| self.tabs.get(i)) else {
+            return Ok(None);
+        };
+        if tab.windows.contains(&win) {
+            return Err(());
+        }
+        Ok(tab.windows.first().copied())
+    }
+
+    /// The rail of the tab holding `win` (a pane or a rail).
+    pub fn rail_of(&self, win: u64) -> Option<u64> {
+        let tab = self.tabs.iter().find(|t| t.windows.contains(&win) || t.rails.contains(&win))?;
+        tab.rails.first().copied()
+    }
+
     /// The pane was closed: the session is gone from the deck.
     pub fn window_closed(&mut self, win: u64) -> Option<Session> {
+        // Out of its tab now, not at the watcher's next order: the rail and the
+        // header never show a pane that is gone.
+        for t in &mut self.tabs {
+            t.windows.retain(|w| *w != win);
+        }
         let pos = self.sessions.iter().position(|s| s.kitty_window == Some(win))?;
         let s = self.sessions.remove(pos);
         self.closed.insert(s.sid.clone());
@@ -909,6 +1010,23 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_closed_deck_forgets_its_sessions_but_not_the_revision() {
+        let mut st = Store::default();
+        st.register("a", Some(1), "/p/a", 10);
+        st.register("b", Some(2), "/p/b", 10);
+        st.focus_changed(2, true);
+        let rev = st.rev;
+        let mut gone = st.deck_closed();
+        gone.sort();
+        assert_eq!(gone, vec!["a", "b"]);
+        assert!(st.sessions.is_empty() && st.focused_window.is_none() && !st.user_in_deck());
+        assert!(st.rev > rev, "the panel's long poll must see it");
+        // The next deck numbers its sessions from 1 again.
+        st.register("c", Some(1), "/p/c", 20);
+        assert_eq!(st.get("c").unwrap().index, 1);
+    }
 
     fn hook(event: &str, extra: Value) -> Value {
         let mut v = json!({
@@ -1301,6 +1419,47 @@ mod tests {
     }
 
     #[test]
+    fn the_rails_keys_act_on_the_session_you_were_last_in() {
+        use crate::proto::TabInfo;
+        let mut st = store_with_session(); // s1 in pane 7
+        st.register("s2", Some(8), "/p/b", 2);
+        st.tabs = vec![TabInfo { id: 1, windows: vec![7, 8], rails: vec![20], zoomed: false }, TabInfo { id: 2, windows: vec![9], rails: vec![21], zoomed: false }];
+        // Nothing focused yet, and the rail takes focus: its tab's first session.
+        st.focus_changed(20, true);
+        assert_eq!(st.near_session_window(), Some(7));
+        // In a session, then into the rail: that session.
+        st.focus_changed(8, true);
+        assert_eq!(st.near_session_window(), Some(8));
+        st.focus_changed(8, false);
+        st.focus_changed(20, true);
+        assert_eq!((st.focused_window, st.near_session_window()), (Some(20), Some(8)));
+        // The rail of a pane's tab, and of the rail itself.
+        assert_eq!(st.rail_of(8), Some(20));
+        assert_eq!(st.rail_of(20), Some(20));
+        assert_eq!(st.rail_of(9), Some(21));
+        assert_eq!(st.rail_of(99), None);
+        // The session that was last focused closes: back to the tab's first one.
+        st.window_closed(8);
+        assert_eq!(st.near_session_window(), Some(7));
+    }
+
+    #[test]
+    fn moving_a_pane_to_a_workspace() {
+        use crate::proto::TabInfo;
+        let st = Store {
+            tabs: vec![TabInfo { id: 1, windows: vec![7, 8], rails: vec![20], zoomed: false }, TabInfo { id: 5, windows: vec![9], rails: vec![], zoomed: false }],
+            ..Default::default()
+        };
+        assert_eq!(st.move_target(7, 2), Ok(Some(9)), "beside workspace 2's first pane");
+        assert_eq!(st.move_target(7, 1), Err(()), "already there");
+        assert_eq!(st.move_target(7, 0), Ok(None), "a tab of its own");
+        assert_eq!(st.move_target(7, 3), Ok(None), "past the last: a new one");
+        assert_eq!(st.tab_of(20).map(|(i, t)| (i, t.id)), Some((0, 1)));
+        assert_eq!(st.tab_of(9).map(|(i, t)| (i, t.id)), Some((1, 5)));
+        assert!(st.tab_of(99).is_none());
+    }
+
+    #[test]
     fn focus_tracks_the_focused_session() {
         let mut st = store_with_session();
         st.register("s2", Some(8), "/p/b", 2);
@@ -1403,6 +1562,24 @@ mod tests {
         assert!(st.window_closed(42).is_none());
     }
 
+    #[test]
+    fn pane_titles_become_topics_and_closed_panes_leave_their_tab() {
+        let mut st = store_with_session();
+        let titles = |t: &str| std::collections::BTreeMap::from([("7".to_string(), t.to_string())]);
+        assert!(st.set_titles(&titles("✳ Fix the login")));
+        assert_eq!(st.get("s1").unwrap().title.as_deref(), Some("Fix the login"));
+        assert!(!st.set_titles(&titles("✻ Fix the login")), "the spinner turning is no change");
+        for nothing in ["✳ Claude Code", "proj", ""] {
+            st.set_titles(&titles(nothing));
+            assert_eq!(st.get("s1").unwrap().title, None, "{nothing:?} says nothing");
+        }
+        st.tabs = vec![crate::proto::TabInfo { id: 1, windows: vec![7, 8], rails: vec![9], zoomed: false }];
+        st.window_closed(8);
+        assert_eq!(st.tabs[0].windows, vec![7], "a pane that isn't a session leaves too");
+        st.window_closed(7);
+        assert!(st.tabs[0].windows.is_empty());
+    }
+
     fn sub(event: &str, extra: Value) -> Value {
         let mut v = hook(event, extra);
         v["agent_id"] = json!("agent-9");
@@ -1428,6 +1605,24 @@ mod tests {
         let t = st.apply_hook("s1", Some(7), &sub("PostToolUse", json!({"tool_name": "Edit"})), 4).unwrap();
         assert_eq!(t.to, Status::Working);
         assert_eq!(st.get("s1").unwrap().pending_tool, None);
+    }
+
+    #[test]
+    fn an_upgrade_hands_over_what_a_prompt_is_about() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", Some(7), &hook("UserPromptSubmit", json!({"prompt": "go"})), 1);
+        st.apply_hook("s1", Some(7), &hook("PreToolUse", json!({"tool_name": "Agent", "tool_input": {"description": "look around"}})), 2);
+        st.apply_hook("s1", Some(7), &hook("PermissionRequest", json!({"tool_name": "Edit", "tool_input": {"file_path": "/a/b.rs"}})), 3);
+        // What `upgrade` does: the sessions, as `state` gives them, to the new daemon.
+        let text = serde_json::to_string(&st.sessions).unwrap();
+        let mut new = Store::default();
+        new.adopt(serde_json::from_str(&text).unwrap());
+        let s = new.get("s1").unwrap();
+        assert_eq!(s.pending_tool.as_deref(), Some("Edit"));
+        assert_eq!(s.agent_queue, ["look around"]);
+        let t = new.apply_hook("s1", Some(7), &sub("PreToolUse", json!({"tool_name": "Read"})), 4);
+        assert!(t.is_none(), "another agent's work still leaves the prompt alone");
+        assert_eq!(new.get("s1").unwrap().status, Status::NeedsYou);
     }
 
     #[test]
@@ -1680,6 +1875,21 @@ mod tests {
         let t = st.apply_hook("s1", Some(7), &agent("PostToolUse", "a1", json!({"tool_name": "Read"})), 20).unwrap();
         assert_eq!((t.from, t.to), (Status::YourTurn, Status::Background));
         assert_eq!(st.get("s1").unwrap().last_action.as_deref(), Some("Waiting on agent: general-purpose"));
+    }
+
+    #[test]
+    fn an_agent_known_to_be_finished_is_forgotten_at_once() {
+        // Its SubagentStop never came, but its report was handed back.
+        let mut st = store_with_session();
+        st.apply_hook("s1", Some(7), &hook("UserPromptSubmit", json!({"prompt": "x"})), 10);
+        st.apply_hook("s1", Some(7), &agent("SubagentStart", "a1", json!({})), 11);
+        st.apply_hook("s1", Some(7), &hook("Stop", json!({})), 20);
+        assert_eq!(st.get("s1").unwrap().status, Status::Background);
+        st.forget_agents("s1", &["other".to_string()]);
+        assert_eq!(st.get("s1").unwrap().bg_agents.len(), 1);
+        st.forget_agents("s1", &["a1".to_string()]);
+        assert!(st.settle("s1", vec![], false, 30).0);
+        assert_eq!(st.settle("s1", vec![], false, 30 + BG_GRACE_MS).1.map(|t| t.to), Some(Status::YourTurn));
     }
 
     #[test]

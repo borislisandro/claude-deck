@@ -1,6 +1,7 @@
 #![allow(clippy::collapsible_if, clippy::unnecessary_sort_by)]
 
 mod config;
+mod critter;
 mod daemon;
 mod git;
 mod hook;
@@ -9,10 +10,14 @@ mod kwin;
 mod locked;
 mod notify;
 mod paths;
+mod palette;
 mod picker;
 mod procs;
 mod proto;
+mod rail;
 mod run_session;
+mod selftest;
+mod sounds;
 mod state;
 mod usage;
 mod voice;
@@ -51,6 +56,9 @@ enum Cmd {
         /// Show the project picker in the new pane instead of using DIR.
         #[arg(long)]
         pick: bool,
+        /// Beside the session you were last in, in its folder (the rail's keys).
+        #[arg(long)]
+        near_last: bool,
     },
     /// List sessions.
     Ls,
@@ -145,8 +153,22 @@ enum Cmd {
     },
     /// List the closed workspaces `restore` can reopen.
     Workspaces,
-    /// Close the deck and every session in it.
-    Quit,
+    /// Close the deck and every session in it. It stays ready in the background.
+    Quit {
+        /// Ask first, in the deck, as its close button does (what the panel menu runs).
+        #[arg(long)]
+        ask: bool,
+    },
+    /// Start in the background without opening the deck, so the island and Meta+Space
+    /// are ready (what runs at login).
+    Start,
+    /// Close the deck and stop running in the background.
+    Stop,
+    /// Start in the background at login: on, off, or (no argument) show which.
+    Autostart {
+        #[arg(value_enum)]
+        state: Option<Switch>,
+    },
     /// The project picker (`--exec`: become a session in the chosen folder).
     Pick {
         #[arg(long)]
@@ -157,8 +179,40 @@ enum Cmd {
         #[arg(long, value_name = "WINDOW")]
         from: Option<String>,
     },
-    /// The session overview (ctrl+shift+o).
-    Overview,
+    /// The session rail down the left of a deck tab (the deck opens it by itself).
+    #[command(hide = true)]
+    Rail,
+    /// Move keyboard focus to the rail of the tab you're in (ctrl+shift+e).
+    #[command(hide = true)]
+    RailFocus,
+    /// Narrow the rails to their glyphs and numbers, or back (ctrl+shift+b).
+    RailCompact,
+    /// Set the rails' width in columns: 36, +4, -4, or reset (to the config's). Dragging
+    /// a rail's edge does the same. Kept across restarts.
+    RailWidth {
+        #[arg(allow_hyphen_values = true)]
+        width: String,
+    },
+    /// Lay out the sessions of the tab you're in: columns, rows, grid, main, next, or equalize.
+    Layout {
+        #[arg(value_parser = ["columns", "rows", "grid", "main", "next", "equalize"])]
+        name: String,
+    },
+    /// Move a session (by default the one you're in) into workspace N; 0: a tab of its own.
+    MoveTo {
+        workspace: u32,
+        #[arg(long)]
+        sid: Option<String>,
+        /// The pane by its kitty window id (what the deck's keys pass).
+        #[arg(long)]
+        window: Option<u64>,
+    },
+    /// Move the workspace you're in out into a window of its own.
+    PopOut,
+    /// Go to workspace N (as the header and the rail number them).
+    GotoWorkspace { n: u32 },
+    /// The command palette: every session, workspace and deck action, fuzzy-searched (F1).
+    Palette,
     /// The "close the deck?" dialog kitty opens when the deck window is closed.
     #[command(hide = true)]
     ConfirmClose {
@@ -208,6 +262,10 @@ enum Cmd {
         /// Start the deck minimized.
         #[arg(long, hide = true)]
         minimized: bool,
+        /// Start without opening the deck: wait in the background, ready for a click on
+        /// the island, Meta+C or a voice prompt.
+        #[arg(long)]
+        background: bool,
         /// Extra `claude` arguments for the --prompt session.
         #[arg(last = true, hide = true)]
         session_args: Vec<String>,
@@ -227,7 +285,18 @@ enum Cmd {
     /// Swap in a newly installed claude-deck without closing the deck or its sessions.
     Upgrade,
     /// Check that everything the deck needs is in place.
-    Doctor,
+    Doctor {
+        /// Also try the deck's kitty side out in a throwaway, minimized kitty (layouts,
+        /// rails, moving panes), without touching the running deck.
+        #[arg(long)]
+        kitty: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -259,26 +328,14 @@ fn start_daemon(cwd: Option<PathBuf>) -> Result<()> {
     start_daemon_with(cwd, &[])
 }
 
-/// `start_daemon`, with more `daemon` arguments (a voice prompt's first pane).
+/// `start_daemon`, with more `daemon` arguments (`--background`).
 pub fn start_daemon_with(cwd: Option<PathBuf>, extra: &[String]) -> Result<()> {
-    std::fs::create_dir_all(paths::state_dir())?;
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
-    let mut c = std::process::Command::new(paths::self_exe());
-    c.arg("daemon");
+    let mut args = vec!["daemon".to_string()];
     if let Some(cwd) = cwd {
-        c.arg("--cwd").arg(cwd);
+        args.extend(["--cwd".to_string(), cwd.display().to_string()]);
     }
-    c.args(extra);
-    c.stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    c.spawn().context("could not start the daemon")?;
+    args.extend(extra.iter().cloned());
+    spawn_daemon(&args).context("could not start the daemon")?;
     for _ in 0..50 {
         if proto::daemon_running() {
             return Ok(());
@@ -288,18 +345,41 @@ pub fn start_daemon_with(cwd: Option<PathBuf>, extra: &[String]) -> Result<()> {
     anyhow::bail!("the daemon did not start; see {}", paths::log_file().display())
 }
 
+/// `claude-deck <args>` detached from this terminal (its own session, its output in the
+/// log), in the home folder: a daemon that runs for days must not hold on to whatever
+/// folder it was started from.
+fn spawn_daemon(args: &[String]) -> Result<()> {
+    std::fs::create_dir_all(paths::state_dir())?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
+    let mut c = std::process::Command::new(paths::self_exe());
+    c.args(args).current_dir(paths::home()).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    c.spawn()?;
+    Ok(())
+}
+
 /// Hand the running deck over to this binary: copy the old daemon's sessions,
 /// stop it (without letting it close kitty or its sockets), start ourselves adopting
-/// the same kitty.
+/// the same kitty. With the deck closed, the new daemon simply waits in the background.
 fn upgrade() -> Result<()> {
     if !proto::daemon_running() {
         println!("claude-deck is not running; nothing to upgrade");
         return Ok(());
     }
     let state = call(Request::State)?;
-    let kitty_pid = daemon::find_deck_kitty().context("could not find the deck's kitty")?;
-    let old = daemon::find_daemon().context("could not find the running daemon")?;
-    std::fs::write(daemon::handoff_file(), serde_json::to_string(&state["sessions"])?)?;
+    // By their sockets: the daemon and kitty of this deck, never another's.
+    let old = daemon::socket_owner(&paths::daemon_socket()).context("could not find the running daemon")?;
+    let kitty_pid = daemon::socket_owner(&paths::kitty_socket());
+    // The new kitty files first, whole (the new daemon writes the same again).
+    kitty::write_config()?;
+    if kitty_pid.is_some() {
+        std::fs::write(daemon::handoff_file(), serde_json::to_string(&state["sessions"])?)?;
+    }
     // SIGKILL on purpose: the old daemon's shutdown would remove kitty's socket.
     unsafe { libc::kill(old as i32, libc::SIGKILL) };
     for _ in 0..50 {
@@ -309,26 +389,96 @@ fn upgrade() -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = std::fs::remove_file(paths::daemon_socket());
-    std::fs::create_dir_all(paths::state_dir())?;
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
-    let mut c = std::process::Command::new(paths::self_exe());
-    c.args(["daemon", "--adopt-kitty", &kitty_pid.to_string()]);
-    c.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    c.spawn().context("could not start the new daemon")?;
+    let args: Vec<String> = match kitty_pid {
+        Some(pid) => vec!["daemon".into(), "--adopt-kitty".into(), pid.to_string()],
+        None => vec!["daemon".into(), "--background".into()],
+    };
+    spawn_daemon(&args).context("could not start the new daemon")?;
     for _ in 0..50 {
         if proto::daemon_running() {
-            println!("upgraded; {} sessions kept", state["sessions"].as_array().map(|a| a.len()).unwrap_or(0));
+            match kitty_pid {
+                Some(_) => {
+                    println!("upgraded; {} sessions kept", state["sessions"].as_array().map(|a| a.len()).unwrap_or(0));
+                    match reload_kitty_side() {
+                        Ok(()) => println!("the deck's new keys, rail and look are live (no restart needed)"),
+                        Err(e) => println!("{e:#}: the new keys, rail and look come with the deck's next start"),
+                    }
+                }
+                None => println!("upgraded; ready in the background"),
+            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     anyhow::bail!("the new daemon did not start; see {}", paths::log_file().display())
+}
+
+/// `kitty @ <args>` against the deck, from outside the daemon.
+fn deck_rc(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("kitty")
+        .arg("@")
+        .arg("--to")
+        .arg(format!("unix:{}", paths::kitty_socket().display()))
+        .args(args)
+        .env("KITTY_CONFIG_DIRECTORY", paths::kitty_config_dir())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("could not run kitty @")?;
+    if !out.status.success() {
+        anyhow::bail!("kitty @ {}: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Bring the running deck's kitty up to the new version in place: its config (keys,
+/// tab bar, pane headers) and its watcher (the rails, what it tells the daemon). Every
+/// pane and what runs in it stays as it is.
+fn reload_kitty_side() -> Result<()> {
+    deck_rc(&["load-config"])?;
+    let watcher = paths::kitty_config_dir().join("watcher.py");
+    let r = deck_rc(&["kitten", "deck.py", "hot-reload", &watcher.display().to_string()])?;
+    if r != "ok" {
+        anyhow::bail!("kitty kept the old watcher ({r})");
+    }
+    // Each rail is a process of the old binary: closed, the watcher opens them again
+    // (within half a second) from the new one. They hold nothing to lose.
+    let _ = deck_rc(&["close-window", "--match", "var:deck_role=rail"]);
+    Ok(())
+}
+
+/// The login autostart entry: starts the daemon in the background, without the deck.
+fn autostart_entry(exe: &std::path::Path) -> String {
+    let exe = exe.display().to_string();
+    // The desktop entry spec's quoting: a path with spaces in double quotes.
+    let exe = if exe.contains(' ') { format!("\"{}\"", exe.replace('\\', "\\\\").replace('"', "\\\"")) } else { exe };
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Claude Deck\n\
+         Comment=Keeps Claude Deck ready in the background: the panel island and Meta+Space voice prompts\n\
+         Exec={exe} start\n\
+         Icon=claudedeck\n\
+         Terminal=false\n\
+         NoDisplay=true\n\
+         X-KDE-autostart-phase=2\n"
+    )
+}
+
+fn autostart(state: Option<Switch>) -> Result<()> {
+    let path = paths::autostart_file();
+    match state {
+        Some(Switch::On) => {
+            std::fs::create_dir_all(path.parent().context("no autostart folder")?)?;
+            std::fs::write(&path, autostart_entry(&paths::self_exe()))?;
+        }
+        Some(Switch::Off) => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+        None => {}
+    }
+    println!("{}", if path.exists() { "on: claude-deck starts in the background at login" } else { "off" });
+    Ok(())
 }
 
 /// Colors only for a terminal, and never with NO_COLOR set (https://no-color.org).
@@ -389,7 +539,7 @@ fn doctor_checks() -> Vec<(Level, String)> {
         std::process::Command::new(cmd).arg("--version").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     match version_of("kitty") {
-        Some(v) => out.push((Ok, v)),
+        Some(v) => out.push(kitty_version_check(&v)),
         None => out.push((Fail, "kitty: not found. The deck is a kitty window; install kitty".into())),
     }
     let claude = run_session::find_claude();
@@ -405,14 +555,23 @@ fn doctor_checks() -> Vec<(Level, String)> {
     }
     if proto::daemon_running() {
         match proto::call(&Request::State, Duration::from_secs(2)) {
-            Result::Ok(v) => out.push((Ok, format!("deck: running, {}", v["summary"].as_str().unwrap_or("?")))),
+            Result::Ok(v) if v["running"].as_bool() == Some(false) => out.push((Ok, "deck: closed, ready in the background (Meta+C opens it)".into())),
+            Result::Ok(v) => out.push((Ok, format!("deck: open, {}", v["summary"].as_str().unwrap_or("?")))),
             Err(e) => out.push((Fail, format!("deck: the socket exists but the daemon doesn't answer: {e:#}"))),
         }
         if !paths::hook_settings().exists() {
             out.push((Fail, format!("hooks: {} is missing; sessions report nothing", paths::hook_settings().display())));
         }
+        if let Some(caps) = kitty_caps() {
+            out.push(caps_check(&caps));
+        }
     } else {
-        out.push((Warn, "deck: not running (start it with `claude-deck` or Meta+C)".into()));
+        out.push((Warn, "deck: not running (`claude-deck start` readies it in the background; Meta+C opens it)".into()));
+    }
+    if paths::autostart_file().exists() {
+        out.push((Ok, "autostart: ready in the background from login".into()));
+    } else {
+        out.push((Warn, "autostart: off, so the first click or Meta+Space after login waits for the deck to start (`claude-deck autostart on`)".into()));
     }
     for (tool, why) in [("gdbus", "raising the deck, shortcuts and notification cleanup"), ("kpackagetool6", "installing the panel widget")] {
         if which(tool).is_none() {
@@ -438,6 +597,72 @@ fn doctor_checks() -> Vec<(Level, String)> {
     }
     out.push((Ok, format!("log: {}", paths::log_file().display())));
     out
+}
+
+/// The kitty versions the deck is known to work with. Older ones lack what it needs
+/// (conditional key maps for the rail came in 0.32); newer ones may have moved the
+/// internals its kitten uses, which `doctor` then checks in the open deck.
+const KITTY_MIN: (u32, u32) = (0, 32);
+const KITTY_TESTED: (u32, u32) = (0, 47);
+
+/// "kitty 0.47.1 created by Kovid Goyal" -> (0, 47)
+fn kitty_version_check(v: &str) -> (Level, String) {
+    match kitty::parse_version(v) {
+        Some(ver) if ver < KITTY_MIN => (Level::Fail, format!("{v}: too old, the deck needs kitty {}.{} or newer", KITTY_MIN.0, KITTY_MIN.1)),
+        Some(ver) if ver > KITTY_TESTED => (
+            Level::Warn,
+            format!("{v}: newer than the deck was tested with ({}.{}); if tiling or the rail misbehave, `claude-deck doctor` with the deck open says what kitty moved", KITTY_TESTED.0, KITTY_TESTED.1),
+        ),
+        _ => (Level::Ok, v.to_string()),
+    }
+}
+
+/// For the daemon's log at start: what's wrong with this kitty's version, if anything
+/// (true: only a warning). None when it's fine or kitty can't be asked.
+pub(crate) fn kitty_version_warning() -> Option<(bool, String)> {
+    let out = std::process::Command::new("kitty").arg("--version").stdin(std::process::Stdio::null()).output().ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match kitty_version_check(&v) {
+        (Level::Ok, _) => None,
+        (Level::Warn, msg) => Some((true, msg)),
+        (_, msg) => Some((false, msg)),
+    }
+}
+
+/// Ask the open deck's kitten which kitty internals it found (None: no deck to ask).
+fn kitty_caps() -> Option<Value> {
+    let sock = paths::kitty_socket();
+    if !sock.exists() {
+        return None;
+    }
+    let out = std::process::Command::new("kitty")
+        .args(["@", "--to", &format!("unix:{}", sock.display()), "kitten", "deck.py", "caps"])
+        .env("KITTY_CONFIG_DIRECTORY", paths::kitty_config_dir())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// What a kitty upgrade turned off, from the kitten's caps.
+fn caps_check(caps: &Value) -> (Level, String) {
+    let missing: Vec<&str> = [
+        ("splits_tree", "tiling, layouts and the rail"),
+        ("move_window", "moving panes between tabs"),
+        ("insert_window", "dropping a pane beside another"),
+        ("confirm", "asking before closing a busy session"),
+        ("close_hooks", "the deck's own close dialog (kitty asks instead)"),
+    ]
+    .iter()
+    .filter(|(k, _)| caps[*k].as_bool() == Some(false))
+    .map(|(_, what)| *what)
+    .collect();
+    if missing.is_empty() {
+        (Level::Ok, "kitty internals: everything the deck's kitten uses is there".into())
+    } else {
+        (Level::Warn, format!("kitty internals moved; off until the deck catches up: {}", missing.join(", ")))
+    }
 }
 
 fn which(tool: &str) -> Option<PathBuf> {
@@ -490,14 +715,14 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Toggle => {
             if proto::daemon_running() { ok(Request::Toggle) } else { start_daemon(None) }
         }
-        Cmd::New { dir, placement, pick } => {
+        Cmd::New { dir, placement, pick, near_last } => {
             let dir = dir.map(|d| d.canonicalize()).transpose()?;
             if !proto::daemon_running() {
                 // The deck's first pane is a session in `dir`, or the picker.
                 return start_daemon(if pick { None } else { dir });
             }
             let cwd = dir.map(|d| d.display().to_string());
-            ok(Request::New { cwd, placement, pick })
+            ok(Request::New { cwd, placement, pick, near_last })
         }
         Cmd::Ls => {
             for line in format_ls(&call(Request::State)?, use_color()) {
@@ -505,8 +730,13 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Doctor => {
-            let checks = doctor_checks();
+        Cmd::Doctor { kitty } => {
+            let mut checks = doctor_checks();
+            if kitty {
+                for (ok, what) in selftest::run() {
+                    checks.push((if ok { Level::Ok } else { Level::Fail }, format!("kitty test: {what}")));
+                }
+            }
             for line in format_checks(&checks, use_color()) {
                 println!("{line}");
             }
@@ -581,7 +811,16 @@ fn run(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Digest { since } => ok(Request::Digest { since }),
-        Cmd::Restore { index } => ok(Request::Restore { index }),
+        Cmd::Restore { index } => {
+            if !proto::daemon_running() {
+                start_daemon_with(None, &["--background".to_string()])?;
+            }
+            let v = call(Request::Restore { index })?;
+            if let Some(why) = v["reason"].as_str() {
+                eprintln!("claude-deck: {why}");
+            }
+            Ok(())
+        }
         Cmd::Workspaces => {
             for (i, w) in daemon::load_history().iter().enumerate() {
                 let names: Vec<&str> = w.sessions.iter().map(|s| s.project.as_str()).collect();
@@ -589,17 +828,57 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Quit => ok(Request::Quit),
+        Cmd::Quit { ask } => ok(if ask { Request::AskQuit } else { Request::Quit }),
+        Cmd::Start => {
+            if proto::daemon_running() {
+                return Ok(());
+            }
+            start_daemon_with(None, &["--background".to_string()])
+        }
+        Cmd::Stop => {
+            if !proto::daemon_running() {
+                println!("claude-deck is not running");
+                return Ok(());
+            }
+            ok(Request::Stop)?;
+            // Gone once its socket is: `install.sh --uninstall` removes the binary next.
+            for _ in 0..120 {
+                if !proto::daemon_running() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            anyhow::bail!("the daemon is still running; see {}", paths::log_file().display())
+        }
+        Cmd::Autostart { state } => autostart(state),
         Cmd::Pick { exec, placement, from } => {
             enter_folder_of(from.as_deref());
             match picker::pick()? {
                 picker::Picked::Project(dir) if exec => exec_session(&dir),
-                picker::Picked::Project(dir) => ok(Request::New { cwd: Some(dir), placement, pick: false }),
+                picker::Picked::Project(dir) => ok(Request::New { cwd: Some(dir), placement, pick: false, near_last: false }),
                 picker::Picked::Restore(index) => ok(Request::Restore { index }),
                 picker::Picked::Cancel => Ok(()),
             }
         }
-        Cmd::Overview => picker::overview(),
+        Cmd::Rail => rail::run(),
+        Cmd::RailFocus => ok(Request::RailFocus),
+        Cmd::RailCompact => ok(Request::RailCompact),
+        Cmd::RailWidth { width } => {
+            let req = match width.as_str() {
+                "reset" => Request::RailWidth { width: None, delta: None, reset: true },
+                w if w.starts_with('+') || w.starts_with('-') => {
+                    let d: i16 = w.parse().context("a width: 36, +4, -4 or reset")?;
+                    Request::RailWidth { width: None, delta: Some(d), reset: false }
+                }
+                w => Request::RailWidth { width: Some(w.parse().context("a width: 36, +4, -4 or reset")?), delta: None, reset: false },
+            };
+            ok(req)
+        }
+        Cmd::Layout { name } => ok(Request::Layout { name }),
+        Cmd::MoveTo { workspace, sid, window } => ok(Request::MoveTo { sid, window, workspace }),
+        Cmd::PopOut => ok(Request::PopOut),
+        Cmd::GotoWorkspace { n } => ok(Request::GotoWorkspace { n }),
+        Cmd::Palette => palette::run(),
         Cmd::ConfirmClose { quit } => picker::confirm_close(quit),
         Cmd::RunSession {
             sid,
@@ -625,6 +904,7 @@ fn run(cmd: Cmd) -> Result<()> {
             adopt_kitty,
             prompt,
             minimized,
+            background,
             session_args,
         } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -632,12 +912,14 @@ fn run(cmd: Cmd) -> Result<()> {
                 .enable_all()
                 .build()?;
             rt.block_on(daemon::run(
-                cwd,
                 demo,
                 adopt_kitty,
+                background,
                 daemon::FirstPane {
+                    cwd,
                     prompt,
                     args: session_args,
+                    sid: None,
                     minimized,
                 },
             ))
@@ -698,10 +980,42 @@ mod tests {
     }
 
     #[test]
+    fn autostart_starts_in_the_background() {
+        let e = autostart_entry(std::path::Path::new("/home/u/.local/bin/claude-deck"));
+        assert!(e.starts_with("[Desktop Entry]\n"));
+        assert!(e.contains("\nExec=/home/u/.local/bin/claude-deck start\n"), "{e}");
+        assert!(e.contains("\nNoDisplay=true\n"));
+        assert!(e.lines().all(|l| l == l.trim_start()), "no indentation leaks into the file");
+        let spaced = autostart_entry(std::path::Path::new("/home/u/my bin/claude-deck"));
+        assert!(spaced.contains("\nExec=\"/home/u/my bin/claude-deck\" start\n"), "{spaced}");
+    }
+
+    #[test]
     fn doctor_lines() {
         let checks = [(Level::Ok, "a".to_string()), (Level::Warn, "b".into()), (Level::Fail, "c".into())];
         assert_eq!(format_checks(&checks, false), vec!["✓ a", "! b", "✗ c"]);
         assert!(format_checks(&checks, true)[2].starts_with("\x1b[31m✗"));
+    }
+
+    #[test]
+    fn kitty_versions_are_checked() {
+        assert_eq!(kitty::parse_version("kitty 0.47.1 created by Kovid Goyal"), Some((0, 47)));
+        assert_eq!(kitty::parse_version("kitty 1.0 created by Kovid Goyal"), Some((1, 0)));
+        assert_eq!(kitty::parse_version("nonsense"), None);
+        assert_eq!(kitty_version_check("kitty 0.47.1 created by Kovid Goyal").0, Level::Ok);
+        assert_eq!(kitty_version_check("kitty 0.31.0 created by Kovid Goyal").0, Level::Fail);
+        assert_eq!(kitty_version_check("kitty 0.48.0 created by Kovid Goyal").0, Level::Warn);
+        assert_eq!(kitty_version_check("kitty from the future").0, Level::Ok, "unparseable: not worth a warning");
+    }
+
+    #[test]
+    fn caps_say_what_a_kitty_upgrade_turned_off() {
+        let all = serde_json::json!({"splits_tree": true, "move_window": true, "insert_window": true, "confirm": true, "close_hooks": true});
+        assert_eq!(caps_check(&all).0, Level::Ok);
+        let some = serde_json::json!({"splits_tree": true, "move_window": false, "insert_window": true, "confirm": true, "close_hooks": false});
+        let (level, text) = caps_check(&some);
+        assert_eq!(level, Level::Warn);
+        assert!(text.contains("moving panes between tabs") && text.contains("close dialog"), "{text}");
     }
 
     #[test]
@@ -711,7 +1025,15 @@ mod tests {
         let c = Cli::try_parse_from(["claude-deck", "place", "abc", "--next-to", "4", "--side", "left"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::Place { next_to: Some(4), side: Some(Side::Left), .. })));
         let c = Cli::try_parse_from(["claude-deck", "new", "--placement", "hsplit", "--pick"]).unwrap();
-        assert!(matches!(c.cmd, Some(Cmd::New { placement: Placement::Hsplit, pick: true, dir: None })));
+        assert!(matches!(c.cmd, Some(Cmd::New { placement: Placement::Hsplit, pick: true, dir: None, near_last: false })));
+        // What the rail's keys run (kitty.conf).
+        let c = Cli::try_parse_from(["claude-deck", "new", "--near-last", "--placement", "vsplit"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::New { placement: Placement::Vsplit, near_last: true, .. })));
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "rail-focus"]).unwrap().cmd, Some(Cmd::RailFocus)));
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "rail"]).unwrap().cmd, Some(Cmd::Rail)));
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "layout", "main"]).unwrap().cmd, Some(Cmd::Layout { ref name }) if name == "main"));
+        assert!(Cli::try_parse_from(["claude-deck", "layout", "spiral"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "move-to", "2"]).unwrap().cmd, Some(Cmd::MoveTo { workspace: 2, sid: None, window: None })));
         let c = Cli::try_parse_from(["claude-deck", "run-session", "--", "--model", "opus"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::RunSession { ref extra, .. }) if extra == &["--model", "opus"]));
         assert!(Cli::try_parse_from(["claude-deck", "place", "abc", "--side", "diagonal"]).is_err());
@@ -748,6 +1070,10 @@ mod tests {
         assert!(
             matches!(c.cmd, Some(Cmd::Daemon { minimized: true, prompt: Some(_), ref session_args, .. }) if session_args == &["--model", "opus"])
         );
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "daemon", "--background"]).unwrap().cmd, Some(Cmd::Daemon { background: true, .. })));
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "autostart", "on"]).unwrap().cmd, Some(Cmd::Autostart { state: Some(Switch::On) })));
+        assert!(matches!(Cli::try_parse_from(["claude-deck", "autostart"]).unwrap().cmd, Some(Cmd::Autostart { state: None })));
+        assert!(Cli::try_parse_from(["claude-deck", "autostart", "maybe"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["claude-deck", "voice"]).unwrap().cmd,
             Some(Cmd::Voice {

@@ -12,6 +12,7 @@ const KITTY_CONF: &str = include_str!("assets/kitty/kitty.conf");
 const WATCHER: &str = include_str!("assets/kitty/watcher.py");
 const TAB_BAR: &str = include_str!("assets/kitty/tab_bar.py");
 const KITTEN: &str = include_str!("assets/kitty/deck.py");
+const TITLE_BAR: &str = include_str!("assets/kitty/window_title_bar.py");
 
 /// The kitty window class / Wayland app id of the deck; the panel finds the
 /// deck window by it.
@@ -20,8 +21,82 @@ pub const APP_ID: &str = "claude-deck";
 /// Write the deck's kitty config directory. It includes the user's kitty.conf so
 /// fonts, theme and their own keys carry over.
 pub fn write_config() -> Result<()> {
-    let dir = paths::kitty_config_dir();
-    std::fs::create_dir_all(&dir)?;
+    write_config_in(&paths::kitty_config_dir())
+}
+
+/// The same, into `dir` (`doctor --kitty` tries it out in a throwaway kitty).
+pub fn write_config_in(dir: &Path) -> Result<()> {
+    write_config_for(dir, installed_version())
+}
+
+/// kitty's version as (major, minor), from `kitty --version` ("kitty 0.47.1 created by…").
+pub fn parse_version(v: &str) -> Option<(u32, u32)> {
+    let num = v.split_whitespace().nth(1)?;
+    let mut it = num.split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next()??))
+}
+
+/// The installed kitty's version, asked once, and never waited on for long: a kitty
+/// that doesn't answer leaves it unknown (the config as is) rather than holding the
+/// daemon up.
+pub fn installed_version() -> Option<(u32, u32)> {
+    static V: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        use std::io::Read;
+        let mut child = std::process::Command::new("kitty")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        parse_version(&out)
+    })
+}
+
+/// Pane headers came with kitty 0.47; an older kitty would complain about the options
+/// (in a window of its own when the config is reloaded), so it doesn't get them.
+pub fn conf_for(conf: &str, version: Option<(u32, u32)>) -> String {
+    if version.is_none_or(|v| v >= (0, 47)) {
+        return conf.to_string();
+    }
+    conf.lines()
+        .filter(|l| !l.starts_with("window_title_bar") && !l.starts_with("window_title_template"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The top bar repeats the rail (its workspaces, the usage limits): hidden while the
+/// rail is on, the deck's own bar when it's off.
+pub fn tab_bar_style(rail: bool) -> &'static str {
+    if rail { "hidden" } else { "custom" }
+}
+
+/// Write a file whole or not at all: kitty may read it at any moment (a watcher being
+/// hot reloaded, the tab bar after a config reload).
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_config_for(dir: &Path, version: Option<(u32, u32)>) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     let exe = paths::self_exe();
     let user_conf = paths::home().join(".config/kitty/kitty.conf");
     let user_include = if user_conf.exists() { format!("include {}", user_conf.display()) } else { String::new() };
@@ -31,20 +106,20 @@ pub fn write_config() -> Result<()> {
         .replace("{{USER_INCLUDE}}", &user_include)
         .replace("{{LOCAL_INCLUDE}}", &local_include)
         .replace("{{DIR}}", &dir.display().to_string())
-        .replace("{{EXE}}", &exe.display().to_string());
-    std::fs::write(dir.join("kitty.conf"), conf)?;
-    std::fs::write(
-        dir.join("watcher.py"),
-        WATCHER.replace("{{EXE}}", &exe.display().to_string()),
-    )?;
-    std::fs::write(dir.join("tab_bar.py"), TAB_BAR)?;
-    std::fs::write(dir.join("deck.py"), KITTEN)?;
+        .replace("{{EXE}}", &exe.display().to_string())
+        .replace("{{TAB_BAR}}", tab_bar_style(crate::config::Config::load().rail.enabled));
+    write_atomic(&dir.join("kitty.conf"), &conf_for(&conf, version))?;
+    write_atomic(&dir.join("watcher.py"), &WATCHER.replace("{{EXE}}", &exe.display().to_string()))?;
+    write_atomic(&dir.join("tab_bar.py"), TAB_BAR)?;
+    write_atomic(&dir.join("deck.py"), KITTEN)?;
+    write_atomic(&dir.join("window_title_bar.py"), TITLE_BAR)?;
     Ok(())
 }
 
 /// Start the deck's kitty with its first pane running `cmd`.
 /// `minimized`: start out of the way (a voice prompt shouldn't cover your video).
 pub fn spawn(cwd: &Path, cmd: &[String], minimized: bool) -> Result<Child> {
+    write_config()?;
     let sock = paths::kitty_socket();
     let _ = std::fs::remove_file(&sock);
     let dir = paths::kitty_config_dir();
@@ -172,9 +247,16 @@ pub fn window_root(ls: &str, win: u64) -> Option<(Option<u64>, Option<String>)> 
     Some((w["pid"].as_u64(), w["cwd"].as_str().map(String::from)))
 }
 
-pub async fn launch(placement: crate::proto::Placement, cwd: &str, cmd: &[String], near: Option<u64>) -> Result<u64> {
+/// Open a pane running `cmd`. `keep_focus`: the pane opens in the background and focus
+/// stays where it was. A session opened for you while you're elsewhere (a voice prompt)
+/// must not take kitty's focus: the deck would count that as you looking at it, and
+/// stay quiet when it finishes.
+pub async fn launch(placement: crate::proto::Placement, cwd: &str, cmd: &[String], near: Option<u64>, keep_focus: bool) -> Result<u64> {
     use crate::proto::Placement::*;
     let mut args: Vec<String> = vec!["launch".into()];
+    if keep_focus {
+        args.push("--keep-focus".into());
+    }
     match placement {
         Tab => args.push("--type=tab".into()),
         Window => args.push("--type=os-window".into()),
@@ -226,6 +308,25 @@ pub fn clean_tail(text: &str, lines: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_top_bar_gives_way_to_the_rail() {
+        assert_eq!(tab_bar_style(true), "hidden");
+        assert_eq!(tab_bar_style(false), "custom", "no rail: the bar is how you get around");
+        assert!(KITTY_CONF.contains("tab_bar_style {{TAB_BAR}}"));
+    }
+
+    #[test]
+    fn an_older_kitty_gets_no_pane_header_options() {
+        let new = conf_for(KITTY_CONF, Some((0, 47)));
+        assert!(new.contains("window_title_bar top") && new.contains("window_title_template"));
+        assert_eq!(conf_for(KITTY_CONF, None), KITTY_CONF, "unknown: as is");
+        let old = conf_for(KITTY_CONF, Some((0, 40)));
+        assert!(old.lines().all(|l| !l.starts_with("window_title_bar") && !l.starts_with("window_title_template")));
+        assert!(old.contains("enabled_layouts splits,stack"), "the rest stays");
+        assert_eq!(parse_version("kitty 0.47.1 created by Kovid Goyal"), Some((0, 47)));
+    }
+
     use super::*;
 
     #[test]
@@ -272,7 +373,7 @@ mod tests {
         }
         assert!(KITTY_CONF.contains("allow_remote_control socket-only"));
         assert!(KITTY_CONF.contains("watcher {{DIR}}/watcher.py"));
-        for asset in [WATCHER, TAB_BAR, KITTEN] {
+        for asset in [WATCHER, TAB_BAR, KITTEN, TITLE_BAR] {
             assert!(asset.contains("Generated by claude-deck"));
         }
         // The watcher opens the close dialog through the deck's own binary.

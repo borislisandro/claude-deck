@@ -281,7 +281,10 @@ PlasmaCore.Dialog {
                     Layout.alignment: Qt.AlignTop
                     onClicked: {
                         if (overlay.finished) {
-                            overlay.deckRoot.run("toggle")
+                            // Straight to the new session: it opened in a tab of its own,
+                            // behind whatever tab the deck was showing.
+                            const sid = overlay.voice.sid || ""
+                            overlay.deckRoot.run(sid.length > 0 ? "activate " + overlay.deckRoot.shellQuote(sid) : "toggle")
                         } else if (overlay.listening || overlay.working) {
                             overlay.deckRoot.run("voice cancel")
                         }

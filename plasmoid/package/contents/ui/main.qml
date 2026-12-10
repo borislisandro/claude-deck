@@ -17,13 +17,18 @@ PlasmoidItem {
 
     // ---- State from the daemon -------------------------------------------
     property var deck: ({ running: false, rev: 0, sessions: [], counts: {}, unseen: 0, summary: "" })
+    /// The deck (its kitty window) is open.
     readonly property bool running: deck.running === true
+    /// The daemon runs in the background even with the deck closed: a click opens the
+    /// deck at once, and Meta+Space has its speech model loaded.
+    readonly property bool resident: deck.resident === true
     readonly property var sessions: deck.sessions || []
     readonly property int unseen: deck.unseen || 0
     readonly property string focusedSid: deck.focused_sid || ""
     property real now: Date.now()
     /// What is left of the 5-hour and weekly limits (empty until a session reports them).
-    readonly property var usageMeters: running ? Logic.usageMeters(deck.usage, now) : []
+    /// Shown while the deck is closed too: the daemon keeps the last figures.
+    readonly property var usageMeters: Logic.usageMeters(deck.usage, now)
 
     /// Stands in for a session in a delegate that is about to go away. Repeaters
     /// are driven by counts (so delegates survive updates); when the count drops, a
@@ -141,7 +146,8 @@ PlasmoidItem {
     Plasmoid.title: "Claude Deck"
     toolTipMainText: "Claude Deck"
     toolTipSubText: running ? deck.summary
-        : i18n("Closed. Click to open, Meta+Space to talk to Claude")
+        : resident ? i18n("Ready. Click to open the deck, Meta+Space to talk to Claude")
+        : i18n("Not running. Click to start the deck, Meta+Space to talk to Claude")
     toolTipItem: IslandToolTip { deckRoot: root }
     preferredRepresentation: compactRepresentation
     switchWidth: Kirigami.Units.gridUnit * 10
@@ -188,13 +194,16 @@ PlasmoidItem {
         PlasmaCore.Action {
             text: i18n("Restore Last Workspace")
             icon.name: "document-revert-symbolic"
-            onTriggered: root.running ? root.run("restore") : root.run("toggle")
+            // Opens the deck first if it is closed.
+            onTriggered: root.run("restore")
         },
         PlasmaCore.Action {
-            text: i18n("Quit Claude Deck")
+            // The daemon stays, ready for the next click or Meta+Space. Asks first, in
+            // the deck, as its own close button does: every session there ends.
+            text: i18n("Close the Deck…")
             icon.name: "application-exit-symbolic"
             enabled: root.running
-            onTriggered: root.run("quit")
+            onTriggered: root.run("quit --ask")
         }
     ]
 
@@ -272,7 +281,9 @@ PlasmoidItem {
     }
 
     function watch() {
-        const since = running ? deck.rev : 0
+        // The revision even while the deck is closed: a daemon waiting in the background
+        // answers a watch from 0 at once, and the island would poll it in a tight loop.
+        const since = deck.rev || 0
         run("watch --once --since " + since, (code, out) => {
             const next = Logic.parseWatch(out)
             if (next) {
@@ -297,10 +308,13 @@ PlasmoidItem {
         onTriggered: root.watch()
     }
 
+    // Wait times tick by the second; with the deck closed only the usage gauges and
+    // their reset times are left to move, and minutes are enough for those.
     Timer {
-        interval: 1000
-        running: root.running
+        interval: root.running || root.expanded ? 1000 : 30000
+        running: root.running || root.usageMeters.length > 0
         repeat: true
+        triggeredOnStart: true
         onTriggered: root.now = Date.now()
     }
 

@@ -3,9 +3,11 @@
 //!
 //! `claude-deck voice` (the shortcut) becomes a short-lived process that listens
 //! through `parec`, notices when you stop talking, turns the recording into text
-//! with a local Whisper model (`stt.py`, faster-whisper, loaded while you talk) and
-//! starts a session on it, in the project you named. Nothing leaves the machine
-//! except the prompt itself, which goes to Claude like any other.
+//! with a local Whisper model (`stt.py`, faster-whisper) and starts a session on it,
+//! in the project you named. The daemon keeps the model loaded between prompts
+//! (`SttHost`), so the text is there the moment you stop; without a daemon, or with
+//! `voice.keep_loaded` off, the process loads its own while you talk. Nothing leaves
+//! the machine except the prompt itself, which goes to Claude like any other.
 //!
 //! The panel draws all of it: it long-polls this process (`voice watch`) on its own
 //! socket, for the phase and the microphone levels. Pressing the shortcut again
@@ -29,10 +31,6 @@ use crate::proto::{self, Request};
 use crate::{now_ms, paths, picker};
 
 const STT_PY: &str = include_str!("assets/voice/stt.py");
-/// The start chime (`make_chime.py` renders it).
-const LISTEN_WAV: &[u8] = include_bytes!("assets/voice/listen.wav");
-/// `voice.sound_listen` naming the chime above.
-pub const BUILTIN_LISTEN: &str = "deck:listen";
 
 /// One level frame: 50 ms of 16 kHz mono.
 pub const FRAME_MS: u64 = 50;
@@ -86,6 +84,7 @@ pub enum Heard {
 /// it goes (minimum statistics: quiet frames pull it down at once, it creeps up
 /// slowly), so it works in a quiet room and next to a fan alike.
 pub struct Vad {
+    grace_ms: u64,
     floor: f32,
     t_ms: u64,
     started: bool,
@@ -98,11 +97,16 @@ pub struct Vad {
 }
 
 impl Vad {
-    /// The first frames may hold the start chime: they don't count as speech.
-    const GRACE_MS: u64 = 250;
-
     pub fn new(silence_ms: u64, wait_ms: u64, max_ms: u64) -> Vad {
-        Vad { floor: 0.0, t_ms: 0, started: false, loud_run: 0, speech_ms: 0, silent_ms: 0, silence_ms, wait_ms, max_ms }
+        Vad { grace_ms: 250, floor: 0.0, t_ms: 0, started: false, loud_run: 0, speech_ms: 0, silent_ms: 0, silence_ms, wait_ms, max_ms }
+    }
+
+    /// The first `ms` may hold the start chime (from speakers, the microphone hears
+    /// it): it doesn't count as speech, or a prompt you hadn't begun yet would end a
+    /// second after the chime. What you say meanwhile is still recorded.
+    pub fn with_grace(mut self, ms: u64) -> Vad {
+        self.grace_ms = ms;
+        self
     }
 
     pub fn floor(&self) -> f32 {
@@ -124,7 +128,7 @@ impl Vad {
         let floor = self.floor();
         let on = (floor + 12.0).max(-48.0);
         let off = (floor + 7.0).max(-52.0);
-        if db > on && self.t_ms > Self::GRACE_MS {
+        if db > on && self.t_ms > self.grace_ms {
             self.loud_run += 1;
         } else {
             self.loud_run = 0;
@@ -340,19 +344,7 @@ impl Drop for MediaPause {
     }
 }
 
-/// The file to play for a `sound_*` setting: the built-in chime is written out first.
-fn sound_file(setting: &str) -> Option<PathBuf> {
-    if setting == BUILTIN_LISTEN {
-        let p = voice_dir().join("listen.wav");
-        if std::fs::read(&p).ok().as_deref() != Some(LISTEN_WAV) {
-            std::fs::create_dir_all(voice_dir()).ok()?;
-            std::fs::write(&p, LISTEN_WAV).ok()?;
-        }
-        return Some(p);
-    }
-    let p = PathBuf::from(config::expand_tilde(setting));
-    (!setting.is_empty() && p.exists()).then_some(p)
-}
+use crate::sounds::file as sound_file;
 
 fn chime(enabled: bool, setting: &str) {
     let Some(path) = enabled.then(|| sound_file(setting)).flatten() else {
@@ -387,6 +379,8 @@ pub struct State {
     pub project: String,
     pub cwd: String,
     pub model: String,
+    /// The new session's id, once it is starting ("Show the deck" goes to it).
+    pub sid: String,
     /// Why it stopped, for "error".
     pub message: String,
     /// When listening began (unix ms).
@@ -397,6 +391,8 @@ struct Shared {
     state: Mutex<State>,
     rev: watch::Sender<u64>,
     ctl: mpsc::UnboundedSender<Control>,
+    /// A new voice prompt wants to start: stop showing how this one ended, and go.
+    release: tokio::sync::Notify,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -438,7 +434,16 @@ async fn serve(sh: Arc<Shared>, stream: UnixStream) -> Result<()> {
                 serde_json::to_value(sh.state.locked().clone())?
             }
             Some("finish") => {
-                let _ = sh.ctl.send(Control::Finish);
+                // Only a prompt still listening can be sent; the phase tells the shortcut
+                // what it pressed into (see `toggle`).
+                let phase = sh.state.locked().phase.clone();
+                if phase == "listening" {
+                    let _ = sh.ctl.send(Control::Finish);
+                }
+                json!({ "ok": true, "phase": phase })
+            }
+            Some("release") => {
+                sh.release.notify_one();
                 json!({ "ok": true })
             }
             Some("cancel") => {
@@ -483,7 +488,49 @@ pub fn watch(since: u64) -> Result<()> {
             println!("{}", json!({ "phase": "idle", "seq": since }));
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(60));
+        let sock = socket();
+        if sock.exists() {
+            // There but not answering: starting up, or left behind by one that crashed.
+            std::thread::sleep(Duration::from_millis(60));
+        } else {
+            wait_for_file(&sock, deadline);
+        }
+    }
+}
+
+/// Wait until `path` appears or `deadline` passes, asleep in the meantime (inotify on
+/// its folder): between voice prompts the panel's watch costs nothing. Without inotify
+/// (or the folder), it looks every 60 ms instead.
+fn wait_for_file(path: &Path, deadline: Instant) {
+    let fallback = || std::thread::sleep(Duration::from_millis(60));
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return fallback() };
+    let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return fallback() };
+    // SAFETY: plain syscalls on a descriptor this function owns and closes.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+        if fd < 0 {
+            return fallback();
+        }
+        if libc::inotify_add_watch(fd, c_dir.as_ptr(), libc::IN_CREATE | libc::IN_MOVED_TO) < 0 {
+            libc::close(fd);
+            return fallback();
+        }
+        let mut buf = [0u8; 4096];
+        // Checked after the watch is in place, so an appearance in between isn't missed.
+        while !dir.join(name).exists() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let ms = left.as_millis().min(i32::MAX as u128) as i32;
+            if libc::poll(&mut pfd, 1, ms) < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+            // What changed doesn't matter: the loop looks for the file itself.
+            while libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) > 0 {}
+        }
+        libc::close(fd);
     }
 }
 
@@ -502,23 +549,107 @@ pub struct Trial {
 
 /// The shortcut: start listening, or, while listening, send what was said.
 pub fn toggle(trial: Trial) -> Result<()> {
-    if ask(json!({ "op": "finish" }), Duration::from_secs(2)).is_ok() {
-        return Ok(());
+    let mut after_another = false;
+    if let Ok(v) = ask(json!({ "op": "finish" }), Duration::from_secs(2)) {
+        match v["phase"].as_str() {
+            // The last prompt is still showing how it went: that one is over, so this
+            // press starts the next (the card says "press Meta+Space to try again").
+            Some("done" | "error" | "canceled") => {
+                let _ = ask(json!({ "op": "release" }), Duration::from_secs(1));
+                after_another = true;
+            }
+            // Listening: what you said is sent now. Transcribing or starting: it is on
+            // its way already, and a second prompt would have to wait for its microphone.
+            _ => return Ok(()),
+        }
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    rt.block_on(listen(trial))
+    let r = rt.block_on(listen(trial, after_another));
+    // A transcription still running after a cancel isn't waited for.
+    rt.shutdown_background();
+    r
 }
 
 // ---- Listening ---------------------------------------------------------------------
 
-/// The Whisper helper, started at once so the model loads while you talk.
-struct Stt {
+/// Which Whisper a helper runs; a loaded helper is only reused for the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SttKey {
+    pub model: String,
+    pub language: String,
+    pub device: String,
+}
+
+impl SttKey {
+    pub fn of(v: &config::Voice) -> SttKey {
+        SttKey { model: v.stt_model.clone(), language: v.language.clone(), device: v.stt_device.clone() }
+    }
+}
+
+/// The Whisper helper the daemon keeps loaded between voice prompts, so a prompt is
+/// transcribed the moment you stop talking instead of after the model loads.
+#[derive(Default)]
+pub struct SttHost {
+    helper: tokio::sync::Mutex<Option<(SttKey, Stt)>>,
+}
+
+impl SttHost {
+    /// Start the helper for `key` unless it runs already. It loads the model by itself;
+    /// this doesn't wait for that.
+    pub async fn warm(&self, key: &SttKey) -> Result<()> {
+        let mut h = self.helper.lock().await;
+        Self::ensure(&mut h, key).await
+    }
+
+    async fn ensure(h: &mut Option<(SttKey, Stt)>, key: &SttKey) -> Result<()> {
+        if let Some((k, stt)) = h.as_mut() {
+            if k == key && stt.alive() {
+                return Ok(());
+            }
+        }
+        // Another model (the settings changed), or it died: the old one goes first.
+        *h = None;
+        *h = Some((key.clone(), Stt::start(key).await?));
+        Ok(())
+    }
+
+    /// Let the model go (the setting was turned off). Not while it transcribes: the
+    /// caller tries again later.
+    pub fn unload(&self) {
+        if let Ok(mut h) = self.helper.try_lock() {
+            // Dropping the helper kills it (kill_on_drop).
+            *h = None;
+        }
+    }
+
+    /// One prompt at a time: a second waits for the first.
+    pub async fn transcribe(&self, key: &SttKey, wav: &Path, hint: &str) -> Result<String> {
+        let mut h = self.helper.lock().await;
+        Self::ensure(&mut h, key).await?;
+        let Some((_, stt)) = h.as_mut() else { anyhow::bail!("the speech-to-text helper did not start") };
+        match tokio::time::timeout(Duration::from_secs(90), stt.transcribe(wav, hint)).await {
+            Ok(Ok(text)) => Ok(text),
+            // Its answer could still come and be taken for the next prompt's: start afresh.
+            Ok(Err(e)) => {
+                *h = None;
+                Err(e)
+            }
+            Err(_) => {
+                *h = None;
+                anyhow::bail!("speech to text took too long")
+            }
+        }
+    }
+}
+
+/// The Whisper helper (`stt.py`): it loads the model as soon as it starts.
+pub struct Stt {
     child: tokio::process::Child,
     out: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
 
 impl Stt {
-    async fn start(v: &config::Voice) -> Result<Stt> {
+    async fn start(key: &SttKey) -> Result<Stt> {
         let py = python();
         if !py.exists() {
             anyhow::bail!("Voice isn't set up yet. Run: claude-deck voice setup");
@@ -526,7 +657,7 @@ impl Stt {
         let script = write_helper()?;
         let mut child = tokio::process::Command::new(py)
             .arg(script)
-            .args(["--model", &v.stt_model, "--language", &v.language, "--device", &v.stt_device])
+            .args(["--model", &key.model, "--language", &key.language, "--device", &key.device])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -535,6 +666,10 @@ impl Stt {
             .context("could not start the speech-to-text helper")?;
         let out = tokio::io::BufReader::new(child.stdout.take().context("no stdout")?).lines();
         Ok(Stt { child, out })
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     async fn transcribe(&mut self, wav: &Path, hint: &str) -> Result<String> {
@@ -593,9 +728,20 @@ fn short_model(m: &str) -> String {
     }
 }
 
-async fn listen(trial: Trial) -> Result<()> {
-    std::fs::create_dir_all(paths::runtime_dir())?;
-    let Some(_lock) = crate::daemon::acquire_lock(&paths::runtime_dir().join("voice.lock"))? else {
+/// `after_another`: the previous prompt was just told to stop showing how it ended;
+/// its process lets go of the microphone in a moment.
+async fn listen(trial: Trial, after_another: bool) -> Result<()> {
+    crate::daemon::ensure_runtime_dir()?;
+    let lock_path = paths::runtime_dir().join("voice.lock");
+    let mut lock = crate::daemon::acquire_lock(&lock_path)?;
+    for _ in 0..if after_another { 60 } else { 0 } {
+        if lock.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        lock = crate::daemon::acquire_lock(&lock_path)?;
+    }
+    let Some(_lock) = lock else {
         return Ok(()); // a second press racing the first: the first one listens
     };
     let sock = socket();
@@ -612,7 +758,7 @@ async fn listen(trial: Trial) -> Result<()> {
     let start = now_ms();
     let state = State { seq: start, phase: "listening".into(), model: short_model(&v.model), started: start, ..State::default() };
     let (rev, _) = watch::channel(start);
-    let sh = Arc::new(Shared { state: Mutex::new(state), rev, ctl: ctl_tx });
+    let sh = Arc::new(Shared { state: Mutex::new(state), rev, ctl: ctl_tx, release: tokio::sync::Notify::new() });
 
     let sh2 = sh.clone();
     tokio::spawn(async move {
@@ -636,22 +782,89 @@ async fn listen(trial: Trial) -> Result<()> {
             });
         }
     }
-    // Long enough for the panel to see how it ended, and show it.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Long enough for the panel to see how it ended, and show it; a new prompt cuts it short.
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+        _ = sh.release.notified() => {}
+    }
     let _ = std::fs::remove_file(&sock);
     Ok(())
+}
+
+/// How the recording becomes text.
+enum Engine {
+    /// The model the daemon keeps loaded.
+    Daemon(SttKey),
+    /// A helper of our own, loading while you talk.
+    Own(Box<Stt>),
+    /// `voice.stt_command`.
+    Command,
+}
+
+/// Whether the daemon has the model loaded (or is loading it now) for us.
+async fn daemon_keeps_model(key: &SttKey) -> bool {
+    let req = Request::SttWarm { model: key.model.clone(), language: key.language.clone(), device: key.device.clone() };
+    tokio::task::spawn_blocking(move || proto::daemon_running() && proto::call(&req, Duration::from_secs(3)).is_ok()).await.unwrap_or(false)
+}
+
+async fn transcribe(engine: &mut Engine, cmd: &[String], wav: &Path, hint: &str) -> Result<String> {
+    match engine {
+        Engine::Command => run_stt_command(cmd, wav).await,
+        Engine::Own(stt) => tokio::time::timeout(Duration::from_secs(90), stt.transcribe(wav, hint)).await.context("speech to text took too long")?,
+        Engine::Daemon(key) => {
+            let req = Request::Transcribe {
+                wav: wav.display().to_string(),
+                hint: hint.to_string(),
+                model: key.model.clone(),
+                language: key.language.clone(),
+                device: key.device.clone(),
+            };
+            match tokio::task::spawn_blocking(move || proto::call(&req, Duration::from_secs(100))).await? {
+                Ok(v) => Ok(v["text"].as_str().unwrap_or("").to_string()),
+                // The daemon went away (an upgrade, say) with the recording: do it here.
+                Err(_) if !proto::daemon_running() => {
+                    let key = key.clone();
+                    let mut stt = Stt::start(&key).await?;
+                    tokio::time::timeout(Duration::from_secs(90), stt.transcribe(wav, hint)).await.context("speech to text took too long")?
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Removes the file when it goes: a recording of your voice isn't left lying around,
+/// however the prompt ends.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Ok(false): canceled.
 async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::UnboundedReceiver<Control>, trial: &Trial) -> Result<bool> {
     let v = &cfg.voice;
-    let mut stt = if v.stt_command.is_empty() { Some(Stt::start(v).await?) } else { None };
-    let mut media = MediaPause::start(v.pause_media && trial.audio.is_none());
-    chime(v.sounds && trial.audio.is_none(), &v.sound_listen);
+    let key = SttKey::of(v);
+    let mut engine = if !v.stt_command.is_empty() {
+        Engine::Command
+    } else if v.keep_loaded && daemon_keeps_model(&key).await {
+        Engine::Daemon(key)
+    } else {
+        Engine::Own(Box::new(Stt::start(&key).await?))
+    };
+    // Asking each player over D-Bus takes a moment per player: not before the
+    // microphone opens, or the first words are lost.
+    let pause = v.pause_media && trial.audio.is_none();
+    let media = tokio::task::spawn_blocking(move || MediaPause::start(pause));
+    let chimed = v.sounds && trial.audio.is_none() && sound_file(&v.sound_listen).is_some();
+    chime(chimed, &v.sound_listen);
 
     let mut rec = recorder(trial.audio.as_deref())?;
     let mut pcm = rec.stdout.take().context("no audio")?;
-    let mut vad = Vad::new(v.silence_ms, v.wait_s * 1000, v.max_s * 1000);
+    // The deck's chime is half a second long.
+    let mut vad = Vad::new(v.silence_ms, v.wait_s * 1000, v.max_s * 1000).with_grace(if chimed { 650 } else { 150 });
     let mut samples: Vec<i16> = Vec::with_capacity(RATE as usize * 10);
     let mut buf = vec![0u8; FRAME_SAMPLES * 2];
     let mut levels: Vec<f32> = vec![];
@@ -694,7 +907,9 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
         }
     };
     let _ = rec.kill().await;
-    media.resume();
+    if let Ok(mut media) = media.await {
+        media.resume();
+    }
     if !ended {
         anyhow::bail!("I didn't hear anything");
     }
@@ -703,21 +918,16 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
         s.phase = "transcribing".into();
         s.levels.clear();
     });
-    let wav = paths::runtime_dir().join("voice-prompt.wav");
-    std::fs::write(&wav, wav_bytes(&samples))?;
+    let wav = TempFile(paths::runtime_dir().join("voice-prompt.wav"));
+    std::fs::write(&wav.0, wav_bytes(&samples))?;
     let projects: Vec<String> = picker::projects(cfg).into_iter().map(|(p, _)| p).filter(|p| Path::new(p) != paths::home()).collect();
     let hint = whisper_hint(&projects);
     let heard = tokio::select! {
-        r = async {
-            match stt.as_mut() {
-                Some(stt) => tokio::time::timeout(Duration::from_secs(90), stt.transcribe(&wav, &hint)).await.context("speech to text took too long")?,
-                None => run_stt_command(&v.stt_command, &wav).await,
-            }
-        } => r?,
+        r = transcribe(&mut engine, &v.stt_command, &wav.0, &hint) => r?,
         Some(Control::Cancel) = ctl.recv() => return Ok(false),
     };
-    let _ = std::fs::remove_file(&wav);
-    drop(stt);
+    drop(wav);
+    drop(engine);
     let text = clean_prompt(&heard);
     if is_filler(&text) {
         anyhow::bail!("I didn't catch that");
@@ -725,11 +935,13 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
 
     let cwd = route(&text, &projects).unwrap_or_else(|| config::expand_tilde(&v.default_dir));
     let project = Path::new(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
+    let sid = crate::run_session::new_sid();
     sh.update(|s| {
         s.phase = "starting".into();
         s.text = text.clone();
         s.cwd = cwd.clone();
         s.project = if Path::new(&cwd) == paths::home() { "~".into() } else { project };
+        s.sid = sid.clone();
     });
     let mut args: Vec<String> = vec![];
     if !v.model.is_empty() {
@@ -740,27 +952,23 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
         println!("{}", json!({ "cwd": cwd, "prompt": text, "args": args, "open_deck": v.open_deck }));
     } else {
         let (cwd2, text2, open) = (cwd.clone(), text.clone(), v.open_deck);
-        tokio::task::spawn_blocking(move || start_session(&cwd2, &text2, args, open)).await??;
+        tokio::task::spawn_blocking(move || start_session(&cwd2, &text2, args, open, sid)).await??;
     }
     chime(v.sounds && trial.audio.is_none(), &v.sound_done);
     sh.update(|s| s.phase = "done".into());
     Ok(true)
 }
 
-/// A new deck session in `cwd` that starts on `prompt`: a tab in the running deck, or
-/// the first pane of a new one (minimized unless `open`).
-fn start_session(cwd: &str, prompt: &str, args: Vec<String>, open: bool) -> Result<()> {
-    if proto::daemon_running() {
-        proto::call(&Request::Launch { cwd: cwd.into(), prompt: prompt.into(), args, raise: open }, Duration::from_secs(10))?;
-        return Ok(());
+/// A new deck session in `cwd` that starts on `prompt`: a tab in the open deck, or the
+/// first pane of a new one (minimized unless `open`). Without a daemon, one starts in
+/// the background first; it then keeps the model loaded for the next prompt.
+fn start_session(cwd: &str, prompt: &str, args: Vec<String>, open: bool, sid: String) -> Result<()> {
+    if !proto::daemon_running() {
+        crate::start_daemon_with(None, &["--background".to_string()])?;
     }
-    let mut extra = vec!["--prompt".to_string(), prompt.to_string()];
-    if !open {
-        extra.push("--minimized".into());
-    }
-    extra.push("--".into());
-    extra.extend(args);
-    crate::start_daemon_with(Some(PathBuf::from(cwd)), &extra)
+    let req = Request::Launch { cwd: cwd.into(), prompt: prompt.into(), args, raise: open, sid: Some(sid) };
+    proto::call(&req, Duration::from_secs(20))?;
+    Ok(())
 }
 
 // ---- Setup -------------------------------------------------------------------------
@@ -833,9 +1041,10 @@ pub fn readiness(cfg: &Config) -> std::result::Result<String, String> {
         return Err("voice: not set up (run `claude-deck voice setup` for Meta+Space prompts)".into());
     }
     Ok(format!(
-        "voice: {rec}, Whisper {} on {}, sessions on {}",
+        "voice: {rec}, Whisper {} on {}{}, sessions on {}",
         cfg.voice.stt_model,
         cfg.voice.stt_device,
+        if cfg.voice.keep_loaded { " (kept loaded by the deck)" } else { "" },
         if cfg.voice.model.is_empty() { "the default model" } else { &cfg.voice.model }
     ))
 }
@@ -843,6 +1052,30 @@ pub fn readiness(cfg: &Config) -> std::result::Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_a_file_to_appear_without_polling() {
+        let d = std::env::temp_dir().join(format!("claude-deck-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("voice.sock");
+        let _ = std::fs::remove_file(&f);
+        // Nothing comes: it waits until the deadline.
+        let t = Instant::now();
+        wait_for_file(&f, Instant::now() + Duration::from_millis(150));
+        assert!(t.elapsed() >= Duration::from_millis(150));
+        // The file appears: it returns as soon as it does, well before the deadline.
+        let g = f.clone();
+        let maker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(g, "").unwrap();
+        });
+        let t = Instant::now();
+        wait_for_file(&f, Instant::now() + Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(f.exists());
+        maker.join().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn feed(vad: &mut Vad, db: f32, ms: u64) -> Heard {
         let mut h = Heard::Waiting;
@@ -890,6 +1123,18 @@ mod tests {
         let mut vad = Vad::new(1000, 8000, 60_000);
         feed(&mut vad, -38.0, 500);
         assert_eq!(feed(&mut vad, -20.0, 300), Heard::Speaking);
+    }
+
+    #[test]
+    fn the_whole_chime_is_not_speech() {
+        // The deck's chime lasts half a second; heard through speakers it must not
+        // start the prompt, which would then end a second after it.
+        let mut vad = Vad::new(1000, 8000, 60_000).with_grace(650);
+        vad.feed(-60.0);
+        assert_eq!(feed(&mut vad, -18.0, 550), Heard::Waiting);
+        assert!(!vad.heard_speech());
+        assert_eq!(feed(&mut vad, -60.0, 1500), Heard::Waiting, "still waiting for you");
+        assert_eq!(feed(&mut vad, -22.0, 300), Heard::Speaking);
     }
 
     #[test]

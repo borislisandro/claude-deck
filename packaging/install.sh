@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Install claude-deck for the current user (no root needed).
 #
-#   packaging/install.sh                 build, install the binary, widget, icon, launcher, shortcuts
+#   packaging/install.sh                 build, install the binary, widget, icon, launcher, shortcuts,
+#                                        and start it in the background at login (ready on the panel
+#                                        and for Meta+Space, without opening the deck)
 #   packaging/install.sh --add-to-panel  also put the island on your top panel, left of the
 #                                        first system monitor widget, as its own island
 #   packaging/install.sh --voice         also set up voice prompts (Meta+Space): offline
 #                                        speech to text, about 1 GB in ~/.local/share
+#   packaging/install.sh --no-autostart  don't start it at login (it then starts with Meta+C)
 #   packaging/install.sh --uninstall     remove everything again
 set -euo pipefail
 
-ADD_TO_PANEL=0; VOICE=0; UNINSTALL=0
+ADD_TO_PANEL=0; VOICE=0; UNINSTALL=0; AUTOSTART=1
 for arg in "$@"; do
     case "$arg" in
         --add-to-panel) ADD_TO_PANEL=1 ;;
         --voice) VOICE=1 ;;
+        --no-autostart) AUTOSTART=0 ;;
         --uninstall) UNINSTALL=1 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
@@ -28,7 +32,8 @@ WIDGET_ID="com.borislisandro.claudedeck"
 say() { printf '\033[1;38;2;217;119;87m✻\033[0m %s\n' "$*"; }
 
 if (( UNINSTALL )); then
-    "$BIN" quit 2>/dev/null || true
+    "$BIN" stop 2>/dev/null || true
+    "$BIN" autostart off >/dev/null 2>&1 || rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/claude-deck.desktop"
     kpackagetool6 -t Plasma/Applet -r "$WIDGET_ID" 2>/dev/null || true
     rm -f "$BIN" "$APPS/claude-deck.desktop" "$HOME/.local/share/kglobalaccel/claude-deck.desktop" \
           "$APPS/claude-deck-voice.desktop" "$HOME/.local/share/kglobalaccel/claude-deck-voice.desktop" \
@@ -49,6 +54,12 @@ say "Installing the binary to $BIN"
 install -Dm755 target/release/claude-deck "$BIN"
 # A running deck keeps its sessions; the daemon is swapped underneath it.
 "$BIN" upgrade 2>/dev/null | sed 's/^/  /' || true
+if (( AUTOSTART )); then
+    say "Starting in the background, now and at every login"
+    "$BIN" autostart on >/dev/null
+else
+    "$BIN" autostart off >/dev/null
+fi
 
 say "Installing the panel widget"
 if kpackagetool6 -t Plasma/Applet -s "$WIDGET_ID" >/dev/null 2>&1; then
@@ -133,7 +144,13 @@ if (( VOICE )); then
     "$BIN" voice setup 2>&1 | sed 's/^/  /'
 fi
 
-say "Done. Press Meta+C (or run: claude-deck) to open the deck."
+# Ready on the panel now, without opening the deck (after voice setup, so the
+# speech model it keeps loaded is the one just installed).
+if (( AUTOSTART )); then
+    "$BIN" start || true
+fi
+
+say "Done. Click the critter on the panel or press Meta+C (or run: claude-deck) to open the deck."
 if [[ -x "$HOME/.local/share/claude-deck/voice/env/bin/python" ]]; then
     say "Press Meta+Space anywhere and talk to start a session."
 else

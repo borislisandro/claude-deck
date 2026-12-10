@@ -1,14 +1,18 @@
 /*
  * The island: a critter + light per session, as long as they fit. It may take
- * "maxScreenShare" percent of its screen's width and show "collapseAfter"
- * critters at most; short of that it steps down (Logic.islandMode): critters
+ * "maxScreenShare" percent of its screen's width, no more than its panel has left
+ * once the other widgets have their room, and show "collapseAfter" critters at
+ * most; short of that it steps down (Logic.islandMode): critters
  * closer together without wait times, one critter per deck tab (its most urgent
  * session, with a count), a light per session beside one critter, and last a
- * count per state. So a portrait screen gets a leaner island than a wide one.
- * While the deck isn't running: one sleeping critter (it wakes and waves while
- * a voice prompt listens), or zero width with "showWhenClosed" off.
- * The popup opens from its own small button at one end of the pill, so a click
- * that just misses a critter never opens it by surprise.
+ * count per state. So a portrait screen, or a crowded panel, gets a leaner island
+ * than a wide one, and the widgets after it (the system tray) stay in the panel.
+ * While the deck is closed the pill stays, with one sleeping critter (it wakes and
+ * waves while a voice prompt listens, and is grey if nothing runs in the
+ * background), or takes zero width with "showWhenClosed" off.
+ * Whenever the pill shows that one critter (closed, no sessions yet, or collapsed),
+ * clicking it opens the deck. The popup opens from its own small button at one end
+ * of the pill, so a click that just misses a critter never opens it by surprise.
  */
 import QtQuick
 import QtQuick.Layouts
@@ -25,16 +29,59 @@ Item {
     required property var deckRoot
 
     readonly property bool running: deckRoot.running
-    readonly property var sessions: deckRoot.sessions
-    readonly property var groups: deckRoot.groups
+    /// The pill shows: the deck is open, or closed with "showWhenClosed" on.
+    readonly property bool shown: running || deckRoot.showIdle
+    readonly property var sessions: running ? deckRoot.sessions : []
+    readonly property var groups: running ? deckRoot.groups : []
     /// Critter pixel size: whole pixels, as large as the pill allows.
     readonly property int px: Math.max(2, Math.floor(height * 0.84 / 11))
     readonly property real glyph: px * 8
     readonly property real pad: Math.round(px * 4)
-    /// How wide the island may get: a share of its screen's width (0: no limit).
+    /// How wide the island may get: a share of its screen's width (0: no cap), and
+    /// never more than its panel has left over once the other widgets have theirs.
     /// Not for a vertical panel, where the length isn't what runs out.
     readonly property real budget: Plasmoid.formFactor === PlasmaCore.Types.Vertical ? 0
-        : Screen.width * Plasmoid.configuration.maxScreenShare / 100
+        : Logic.islandBudget(Screen.width * Plasmoid.configuration.maxScreenShare / 100, panelRoom)
+
+    /// The panel's row of widgets (its GridLayout) and the island's own slot in it,
+    /// found up the parent chain; null off a panel. Looked up again whenever the
+    /// island moves (a new parent, or another panel's window).
+    property Item panelLayout: null
+    property Item panelSlot: null
+    function findPanel() {
+        let slot = compact, row = compact.parent
+        while (row && !(row instanceof GridLayout)) {
+            slot = row
+            row = row.parent
+        }
+        panelLayout = row
+        panelSlot = row ? slot : null
+    }
+    Component.onCompleted: Qt.callLater(findPanel)
+    onParentChanged: Qt.callLater(findPanel)
+    readonly property var panelWindow: Window.window
+    onPanelWindowChanged: Qt.callLater(findPanel)
+    /// What the panel leaves the island (Logic.panelRoom), or null off a panel. The
+    /// panel's length is its layout's width, but no wider than its window, in case
+    /// the layout sizes to its content once that overflows. The island's own width
+    /// doesn't count, so its steps never feed back into this.
+    /// Only the panel's widget containers count (it holds a Repeater and a drop
+    /// marker too). A container always says it fills; whether its widget does is
+    /// the widget's own Layout.fillWidth.
+    readonly property var panelRoom: {
+        if (!panelLayout || !panelSlot) return null
+        const kids = panelLayout.children, others = []
+        const margins = c => (c.Layout.leftMargin || 0) + (c.Layout.rightMargin || 0)
+        for (let i = 0; i < kids.length; i++) {
+            const c = kids[i]
+            if (c === panelSlot || !c.visible || !c.applet) continue
+            others.push({ fill: !!c.applet.Layout.fillWidth, min: c.Layout.minimumWidth,
+                          pref: c.Layout.preferredWidth, implicit: c.implicitWidth, margins: margins(c) })
+        }
+        const length = panelWindow && panelWindow.width > 0
+            ? Math.min(panelLayout.width, panelWindow.width) : panelLayout.width
+        return Logic.panelRoom(length, panelLayout.columnSpacing, others, margins(panelSlot))
+    }
     /// "sessions" | "sessions-lean" | "tabs" | "lights" | "counts"
     readonly property string mode: Logic.islandMode({
         sessions: sessions,
@@ -60,8 +107,7 @@ Item {
     // carry it instead.
     // Follows the pill, which animates its own width: animating this too would chase
     // a moving target and lag behind it.
-    readonly property real wantedWidth: running ? pill.width + Kirigami.Units.smallSpacing
-        : deckRoot.showIdle ? idle.width + Kirigami.Units.smallSpacing : 0
+    readonly property real wantedWidth: shown ? pill.width + Kirigami.Units.smallSpacing : 0
     Layout.minimumWidth: wantedWidth
     Layout.preferredWidth: wantedWidth
     Layout.maximumWidth: wantedWidth
@@ -97,38 +143,9 @@ Item {
         }
     }
 
-    // The deck is closed: Claude naps on the panel. Click opens the deck, middle
-    // click talks to Claude (as Meta+Space does).
-    Item {
-        id: idle
-        visible: !compact.running && compact.deckRoot.showIdle
-        anchors.centerIn: parent
-        width: sleeper.width + compact.pad * 2
-        height: compact.height
-
-        Critter {
-            id: sleeper
-            anchors.centerIn: parent
-            px: compact.px
-            mood: compact.deckRoot.listening ? "waving" : "resting"
-            body: Plasmoid.configuration.claudeColoredGlyph ? "#d97757" : Kirigami.Theme.textColor
-            animated: Plasmoid.configuration.spinWhileWorking
-            opacity: compact.deckRoot.listening || idleMouse.containsMouse ? 1 : 0.7
-            Behavior on opacity { Glide { quick: true } }
-        }
-
-        MouseArea {
-            id: idleMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
-            onClicked: mouse => compact.deckRoot.run(mouse.button === Qt.MiddleButton ? "voice" : "toggle")
-        }
-    }
-
     Rectangle {
         id: pill
-        visible: compact.running
+        visible: compact.shown
         anchors.centerIn: parent
         height: Math.min(compact.height, Math.max(Math.round(compact.height * 0.74), compact.px * 11 + 4))
         width: content.implicitWidth + compact.pad * 2
@@ -181,15 +198,39 @@ Item {
                 Layout.alignment: Qt.AlignVCenter
             }
 
-            // Deck running but no sessions yet (picker open), or collapsed: one critter.
+            // One critter for the whole deck: closed (Claude naps), open with no
+            // sessions yet (picker), or collapsed. A click opens the deck (or hides it
+            // when it is in front, as Meta+C does); a middle click talks to Claude
+            // while it is closed, and starts a session while it is open.
             Critter {
-                visible: compact.sessions.length === 0 || compact.collapsed
+                id: lone
+                visible: !compact.running || compact.sessions.length === 0 || compact.collapsed
                 px: compact.px
-                mood: compact.sessions.length === 0 ? "idle"
+                mood: !compact.running
+                    ? (compact.deckRoot.listening ? "waving" : compact.deckRoot.resident ? "resting" : "exited")
+                    : compact.sessions.length === 0 ? "idle"
                     : ((compact.deckRoot.deck.counts || {}).working > 0 ? "running" : "resting")
                 body: Plasmoid.configuration.claudeColoredGlyph ? "#d97757" : Kirigami.Theme.textColor
                 animated: Plasmoid.configuration.spinWhileWorking
+                opacity: compact.running || compact.deckRoot.listening || loneMouse.containsMouse ? 1 : 0.7
+                Behavior on opacity { Glide { quick: true } }
                 Layout.alignment: Qt.AlignVCenter
+
+                MouseArea {
+                    id: loneMouse
+                    anchors.fill: parent
+                    // Out to the pill's end on its open side, halfway to its neighbour
+                    // (the popup button's own area takes the other half).
+                    anchors.leftMargin: -(compact.menuOnLeft ? content.spacing / 2 : compact.pad)
+                    anchors.rightMargin: -(compact.menuOnLeft && !compact.collapsed ? compact.pad : content.spacing / 2)
+                    anchors.topMargin: -compact.height
+                    anchors.bottomMargin: -compact.height
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                    onClicked: mouse => compact.deckRoot.run(mouse.button === Qt.LeftButton ? "toggle"
+                        : compact.running ? "new --pick" : "voice")
+                }
             }
 
             // Driven by a count, not the array: a new state then updates each critter

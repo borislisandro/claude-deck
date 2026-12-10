@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-label="The deck: a kitty window with tabs whose titles show each tab's sessions. The first tab is split: on the left Claude waits for permission to deploy, on the right another session is still working">
-<rect width="980" height="520" rx="12" fill="#1a1415"/>
-<path d="M0 12a12 12 0 0 1 12-12h956a12 12 0 0 1 12 12v24H0z" fill="#2a2224"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="The deck: a kitty window with the session rail down its left, listing each workspace as a box of session cards colored by state, with the usage limits at its top. The workspace you're in is split: on the left Claude waits for permission to deploy, on the right another session is still working">
+<rect width="1000" height="560" rx="12" fill="#1a1415"/>
+<path d="M0 12a12 12 0 0 1 12-12h976a12 12 0 0 1 12 12v24H0z" fill="#2a2224"/>
 <svg x="12" y="7" width="22" height="22" viewBox="0 0 128 128">
   <defs>
     <filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2"/></filter>
@@ -24,47 +24,301 @@
   </g>
   </g>
 </svg>
-<text x="490.0" y="23" text-anchor="middle" fill="#e8dfe0" font-family="Inter, Noto Sans, sans-serif" font-size="13.5" font-weight="600">Claude Deck</text>
-<path transform="translate(904,18)" d="M0 0h10" stroke="#9a8a8c" stroke-width="1.5" fill="none"/>
-<path transform="translate(928,13)" d="M0 0h10v10h-10z" stroke="#9a8a8c" stroke-width="1.5" fill="none"/>
-<path transform="translate(952,13)" d="M0 0l10 10M10 0l-10 10" stroke="#9a8a8c" stroke-width="1.5" fill="none"/>
-<rect y="36" width="980" height="28" fill="#150f10"/>
-<rect x="0" y="36" width="215.5" height="28" fill="#3a2c2f"/>
-<text x="14" y="54.5" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524">◆</tspan><tspan fill="#5fbf7a">●</tspan><tspan fill="#ffffff" font-weight="700"> 1 api +1</tspan><tspan fill="#9a8a8c"> · Opus 5.5</tspan><tspan fill="#f5a524"> 2m</tspan></text>
-<rect x="215.5" y="43" width="1" height="14" fill="#ffffff" fill-opacity="0.12"/>
-<rect x="215.5" y="36" width="208.0" height="28" fill="#4a141b"/>
-<text x="229.5" y="54.5" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#ff5a6a">●</tspan><tspan fill="#e8dfe0"> 3 docs</tspan><tspan fill="#9a8a8c"> · Sonnet 5.5</tspan><tspan fill="#ff5a6a"> 4m</tspan></text>
-<rect x="423.5" y="43" width="1" height="14" fill="#ffffff" fill-opacity="0.12"/>
-<text x="437.5" y="54.5" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#b03e49">○</tspan><tspan fill="#e8dfe0"> 4 infra</tspan><tspan fill="#9a8a8c"> · Opus 5.5</tspan></text>
-<rect x="601.5" y="43" width="1" height="14" fill="#ffffff" fill-opacity="0.12"/>
-<text x="615.5" y="54.5" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">●</tspan><tspan fill="#e8dfe0"> 5 ml-pipeline</tspan><tspan fill="#9a8a8c"> · Sonnet 5.5</tspan></text>
-<rect x="839.5" y="43" width="1" height="14" fill="#ffffff" fill-opacity="0.12"/>
-<rect x="490.0" y="64" width="1" height="456" fill="#3a2f31"/>
-<text x="18" y="94" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">&gt; </tspan><tspan fill="#e8dfe0">Put the new rate limiter behind a feature flag</tspan></text>
-<text x="18" y="132" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Update</tspan><tspan fill="#e8dfe0">(src/limiter.rs)</tspan></text>
-<text x="18" y="151" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  Updated src/limiter.rs with 42 additions</tspan></text>
-<text x="18" y="170" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Bash</tspan><tspan fill="#e8dfe0">(cargo test limiter)</tspan></text>
-<text x="18" y="189" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  test result: ok. 18 passed; 0 failed</tspan></text>
-<text x="18" y="208" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524">● </tspan><tspan fill="#e8dfe0" font-weight="700">Bash</tspan><tspan fill="#e8dfe0">(make deploy-staging)</tspan></text>
-<rect x="12" y="223" width="466.0" height="166" rx="6" fill="none" stroke="#f5a524" stroke-opacity="0.7" shape-rendering="geometricPrecision"/>
-<text x="24" y="247" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524" font-weight="700">Bash command</tspan></text>
-<text x="24" y="266" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">  make deploy-staging</tspan></text>
-<text x="24" y="285" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  Deploy the flagged build to staging</tspan></text>
-<text x="24" y="323" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">Do you want to proceed?</tspan></text>
-<text x="24" y="342" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524" font-weight="700">&gt; 1. Yes</tspan></text>
-<text x="24" y="361" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">  2. Yes, and don’t ask again this session</tspan></text>
-<text x="24" y="380" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">  3. No, and tell Claude what to do</tspan></text>
-<text x="508.0" y="94" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">&gt; </tspan><tspan fill="#e8dfe0">Wire the checkout page to the pricing API</tspan></text>
-<text x="508.0" y="132" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Read</tspan><tspan fill="#e8dfe0">(src/pages/Checkout.tsx)</tspan></text>
-<text x="508.0" y="151" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  Read 214 lines</tspan></text>
-<text x="508.0" y="170" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Update</tspan><tspan fill="#e8dfe0">(src/pages/Checkout.tsx)</tspan></text>
-<text x="508.0" y="189" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  Updated with 31 additions and 12 removals</tspan></text>
-<text x="508.0" y="208" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Bash</tspan><tspan fill="#e8dfe0">(npm test -- checkout)</tspan></text>
-<text x="508.0" y="227" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  Running…</tspan></text>
-<text x="508.0" y="265" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#d97757">✻ Wiring… </tspan><tspan fill="#9a8a8c">(esc to interrupt)</tspan></text>
-<rect x="502.0" y="442" width="460.0" height="30" rx="6" fill="none" stroke="#6b5f60" shape-rendering="geometricPrecision"/>
-<text x="514.0" y="462" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">&gt; </tspan></text>
-<rect x="529.0" y="450" width="7.5" height="15" fill="#e8dfe0" fill-opacity="0.8"/>
-<text x="18" y="498" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="11.5" xml:space="preserve"><tspan fill="#9a8a8c">5h 23% (2h 10m) · 7d 41% (3d 2h)</tspan></text>
-<text x="508.0" y="498" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="11.5" xml:space="preserve"><tspan fill="#9a8a8c">5h 23% (2h 10m) · 7d 41% (3d 2h)</tspan></text>
+<text x="500.0" y="23" text-anchor="middle" fill="#e8dfe0" font-family="Inter, Noto Sans, sans-serif" font-size="13.5" font-weight="600">Claude Deck</text>
+<path transform="translate(924,18)" d="M0 0h10" stroke="#9a8a8c" stroke-width="1.5" fill="none"/>
+<path transform="translate(948,13)" d="M0 0h10v10h-10z" stroke="#9a8a8c" stroke-width="1.5" fill="none"/>
+<path transform="translate(972,13)" d="M0 0l10 10M10 0l-10 10" stroke="#9a8a8c" stroke-width="1.5" fill="none"/>
+<rect x="0" y="36" width="267.0" height="512" fill="#1d1617"/>
+<rect x="0" y="36" width="267.0" height="23" fill="#2a2224"/>
+<text x="10" y="51" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e3253d">✻</tspan><tspan fill="#e8dfe0"> sessions</tspan></text>
+<rect x="28" y="70" width="3" height="1" fill="#e3253d"/>
+<rect x="28" y="71" width="3" height="1" fill="#e3253d"/>
+<rect x="28" y="72" width="3" height="1" fill="#e3253d"/>
+<rect x="28" y="73" width="3" height="1" fill="#914f3a"/>
+<rect x="28" y="74" width="3" height="1" fill="#914f3a"/>
+<rect x="28" y="75" width="3" height="1" fill="#914f3a"/>
+<rect x="16" y="76" width="6" height="1" fill="#ff906c"/>
+<rect x="22" y="76" width="21" height="1" fill="#d97757"/>
+<rect x="16" y="77" width="6" height="1" fill="#ff906c"/>
+<rect x="22" y="77" width="21" height="1" fill="#d97757"/>
+<rect x="16" y="78" width="6" height="1" fill="#ff906c"/>
+<rect x="22" y="78" width="21" height="1" fill="#d97757"/>
+<rect x="16" y="79" width="6" height="1" fill="#d97757"/>
+<rect x="22" y="79" width="3" height="1" fill="#1b1112"/>
+<rect x="25" y="79" width="9" height="1" fill="#d97757"/>
+<rect x="34" y="79" width="3" height="1" fill="#1b1112"/>
+<rect x="37" y="79" width="6" height="1" fill="#d97757"/>
+<rect x="16" y="80" width="6" height="1" fill="#d97757"/>
+<rect x="22" y="80" width="3" height="1" fill="#1b1112"/>
+<rect x="25" y="80" width="9" height="1" fill="#d97757"/>
+<rect x="34" y="80" width="3" height="1" fill="#1b1112"/>
+<rect x="37" y="80" width="6" height="1" fill="#d97757"/>
+<rect x="16" y="81" width="6" height="1" fill="#d97757"/>
+<rect x="22" y="81" width="3" height="1" fill="#1b1112"/>
+<rect x="25" y="81" width="9" height="1" fill="#d97757"/>
+<rect x="34" y="81" width="3" height="1" fill="#1b1112"/>
+<rect x="37" y="81" width="6" height="1" fill="#d97757"/>
+<rect x="13" y="82" width="33" height="1" fill="#d97757"/>
+<rect x="13" y="83" width="33" height="1" fill="#d97757"/>
+<rect x="13" y="84" width="33" height="1" fill="#d97757"/>
+<rect x="16" y="85" width="27" height="1" fill="#d97757"/>
+<rect x="16" y="86" width="27" height="1" fill="#d97757"/>
+<rect x="16" y="87" width="27" height="1" fill="#d97757"/>
+<rect x="16" y="88" width="27" height="1" fill="#bd674c"/>
+<rect x="16" y="89" width="27" height="1" fill="#bd674c"/>
+<rect x="16" y="90" width="27" height="1" fill="#bd674c"/>
+<rect x="19" y="91" width="3" height="1" fill="#914f3a"/>
+<rect x="25" y="91" width="3" height="1" fill="#914f3a"/>
+<rect x="31" y="91" width="3" height="1" fill="#914f3a"/>
+<rect x="37" y="91" width="3" height="1" fill="#914f3a"/>
+<rect x="19" y="92" width="3" height="1" fill="#914f3a"/>
+<rect x="25" y="92" width="3" height="1" fill="#914f3a"/>
+<rect x="31" y="92" width="3" height="1" fill="#914f3a"/>
+<rect x="37" y="92" width="3" height="1" fill="#914f3a"/>
+<rect x="19" y="93" width="3" height="1" fill="#914f3a"/>
+<rect x="25" y="93" width="3" height="1" fill="#914f3a"/>
+<rect x="31" y="93" width="3" height="1" fill="#914f3a"/>
+<rect x="37" y="93" width="3" height="1" fill="#914f3a"/>
+<rect x="19" y="94" width="3" height="1" fill="#914f3a"/>
+<rect x="25" y="94" width="3" height="1" fill="#914f3a"/>
+<rect x="31" y="94" width="3" height="1" fill="#914f3a"/>
+<rect x="37" y="94" width="3" height="1" fill="#914f3a"/>
+<rect x="19" y="95" width="3" height="1" fill="#914f3a"/>
+<rect x="25" y="95" width="3" height="1" fill="#914f3a"/>
+<rect x="31" y="95" width="3" height="1" fill="#914f3a"/>
+<rect x="37" y="95" width="3" height="1" fill="#914f3a"/>
+<rect x="19" y="96" width="3" height="1" fill="#914f3a"/>
+<rect x="25" y="96" width="3" height="1" fill="#914f3a"/>
+<rect x="31" y="96" width="3" height="1" fill="#914f3a"/>
+<rect x="37" y="96" width="3" height="1" fill="#914f3a"/>
+<text x="56" y="79" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e3253d" font-weight="700">CLAUDE DECK</tspan></text>
+<text x="56" y="98" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">5-hour </tspan><tspan fill="#5fbf7a" font-weight="700">77% left</tspan></text>
+<text x="56" y="117" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">Weekly </tspan><tspan fill="#f5a524" font-weight="700">41% left</tspan></text>
+<text x="255.0" y="98" text-anchor="end" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" fill="#9a8a8c">↻ 2h 10m</text>
+<text x="255.0" y="117" text-anchor="end" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" fill="#9a8a8c">↻ 3d 2h</text>
+<rect x="10" y="128" width="247.0" height="1" fill="#9a8a8c" fill-opacity="0.5"/>
+<rect x="10" y="142" width="247.0" height="92" rx="6" fill="none" stroke="#e3253d" stroke-width="1.6"/>
+<rect x="20" y="136" width="49.5" height="12" fill="#1d1617"/>
+<text x="26" y="146" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e3253d">1 </tspan><tspan fill="#e8dfe0" font-weight="700">api</tspan></text>
+<rect x="10" y="154" width="3" height="34" fill="#e3253d"/>
+<rect x="30" y="162" width="2" height="1" fill="#f5a524"/>
+<rect x="30" y="163" width="2" height="1" fill="#f5a524"/>
+<rect x="30" y="164" width="2" height="1" fill="#914f3a"/>
+<rect x="30" y="165" width="2" height="1" fill="#914f3a"/>
+<rect x="22" y="166" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="166" width="14" height="1" fill="#d97757"/>
+<rect x="22" y="167" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="167" width="13" height="1" fill="#d97757"/>
+<rect x="39" y="167" width="1" height="1" fill="#bd674c"/>
+<rect x="22" y="168" width="6" height="1" fill="#d97757"/>
+<rect x="28" y="168" width="2" height="1" fill="#1b1112"/>
+<rect x="30" y="168" width="6" height="1" fill="#d97757"/>
+<rect x="36" y="168" width="2" height="1" fill="#1b1112"/>
+<rect x="38" y="168" width="4" height="1" fill="#d97757"/>
+<rect x="22" y="169" width="20" height="1" fill="#d97757"/>
+<rect x="20" y="170" width="20" height="1" fill="#d97757"/>
+<rect x="20" y="171" width="20" height="1" fill="#d97757"/>
+<rect x="22" y="172" width="18" height="1" fill="#d97757"/>
+<rect x="22" y="173" width="18" height="1" fill="#d97757"/>
+<rect x="22" y="174" width="18" height="1" fill="#bd674c"/>
+<rect x="22" y="175" width="18" height="1" fill="#bd674c"/>
+<rect x="24" y="176" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="176" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="176" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="176" width="2" height="1" fill="#914f3a"/>
+<rect x="24" y="177" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="177" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="177" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="177" width="2" height="1" fill="#914f3a"/>
+<rect x="24" y="178" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="178" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="178" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="178" width="2" height="1" fill="#914f3a"/>
+<rect x="24" y="179" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="179" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="179" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="179" width="2" height="1" fill="#914f3a"/>
+<text x="50" y="168" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524">◆ </tspan><tspan fill="#f5a524" font-weight="700">Deploy flag</tspan></text>
+<text x="249.0" y="168" text-anchor="end" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" fill="#f5a524">2m</text>
+<text x="65.0" y="187" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">Wants to: deploy</tspan></text>
+<rect x="28" y="198" width="2" height="1" fill="#5fbf7a"/>
+<rect x="28" y="199" width="2" height="1" fill="#5fbf7a"/>
+<rect x="30" y="200" width="2" height="1" fill="#914f3a"/>
+<rect x="30" y="201" width="2" height="1" fill="#914f3a"/>
+<rect x="22" y="202" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="202" width="14" height="1" fill="#d97757"/>
+<rect x="22" y="203" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="203" width="14" height="1" fill="#d97757"/>
+<rect x="18" y="204" width="2" height="1" fill="#ffffff" fill-opacity="0.30"/>
+<rect x="22" y="204" width="6" height="1" fill="#d97757"/>
+<rect x="28" y="204" width="2" height="1" fill="#1b1112"/>
+<rect x="30" y="204" width="6" height="1" fill="#d97757"/>
+<rect x="36" y="204" width="2" height="1" fill="#1b1112"/>
+<rect x="38" y="204" width="2" height="1" fill="#d97757"/>
+<rect x="22" y="205" width="6" height="1" fill="#d97757"/>
+<rect x="28" y="205" width="2" height="1" fill="#1b1112"/>
+<rect x="30" y="205" width="6" height="1" fill="#d97757"/>
+<rect x="36" y="205" width="2" height="1" fill="#1b1112"/>
+<rect x="38" y="205" width="2" height="1" fill="#d97757"/>
+<rect x="20" y="206" width="22" height="1" fill="#d97757"/>
+<rect x="20" y="207" width="22" height="1" fill="#d97757"/>
+<rect x="22" y="208" width="18" height="1" fill="#d97757"/>
+<rect x="18" y="209" width="1" height="1" fill="#ffffff" fill-opacity="0.30"/>
+<rect x="22" y="209" width="18" height="1" fill="#d97757"/>
+<rect x="22" y="210" width="18" height="1" fill="#bd674c"/>
+<rect x="22" y="211" width="18" height="1" fill="#bd674c"/>
+<rect x="24" y="212" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="212" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="212" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="212" width="2" height="1" fill="#914f3a"/>
+<rect x="24" y="213" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="213" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="213" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="213" width="2" height="1" fill="#914f3a"/>
+<text x="50" y="206" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#5fbf7a">Checkout pricing</tspan></text>
+<text x="65.0" y="225" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">Running npm test</tspan></text>
+<rect x="10" y="256" width="247.0" height="54" rx="6" fill="none" stroke="#5a4c4e" stroke-width="1.2"/>
+<rect x="20" y="250" width="57.0" height="12" fill="#1d1617"/>
+<text x="26" y="260" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">2 </tspan><tspan fill="#e8dfe0" font-weight="700">docs</tspan></text>
+<rect x="41" y="279" width="5" height="1" fill="#ff5a6a" fill-opacity="0.95"/>
+<rect x="44" y="280" width="1" height="1" fill="#ff5a6a" fill-opacity="0.95"/>
+<rect x="43" y="281" width="1" height="1" fill="#ff5a6a" fill-opacity="0.95"/>
+<rect x="42" y="282" width="1" height="1" fill="#ff5a6a" fill-opacity="0.95"/>
+<rect x="41" y="283" width="5" height="1" fill="#ff5a6a" fill-opacity="0.95"/>
+<rect x="36" y="285" width="3" height="1" fill="#ff5a6a" fill-opacity="0.23"/>
+<rect x="32" y="286" width="2" height="1" fill="#914f3a"/>
+<rect x="37" y="286" width="1" height="1" fill="#ff5a6a" fill-opacity="0.23"/>
+<rect x="32" y="287" width="2" height="1" fill="#914f3a"/>
+<rect x="34" y="287" width="2" height="1" fill="#ff5a6a"/>
+<rect x="36" y="287" width="3" height="1" fill="#ff5a6a" fill-opacity="0.23"/>
+<rect x="22" y="288" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="288" width="14" height="1" fill="#d97757"/>
+<rect x="22" y="289" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="289" width="14" height="1" fill="#d97757"/>
+<rect x="20" y="290" width="5" height="1" fill="#d97757"/>
+<rect x="25" y="290" width="1" height="1" fill="#1b1112"/>
+<rect x="26" y="290" width="2" height="1" fill="#d97757"/>
+<rect x="28" y="290" width="1" height="1" fill="#1b1112"/>
+<rect x="29" y="290" width="4" height="1" fill="#d97757"/>
+<rect x="33" y="290" width="1" height="1" fill="#1b1112"/>
+<rect x="34" y="290" width="2" height="1" fill="#d97757"/>
+<rect x="36" y="290" width="1" height="1" fill="#1b1112"/>
+<rect x="37" y="290" width="5" height="1" fill="#d97757"/>
+<rect x="20" y="291" width="6" height="1" fill="#d97757"/>
+<rect x="26" y="291" width="2" height="1" fill="#1b1112"/>
+<rect x="28" y="291" width="6" height="1" fill="#d97757"/>
+<rect x="34" y="291" width="2" height="1" fill="#1b1112"/>
+<rect x="36" y="291" width="6" height="1" fill="#d97757"/>
+<rect x="22" y="292" width="18" height="1" fill="#bd674c"/>
+<rect x="22" y="293" width="18" height="1" fill="#bd674c"/>
+<text x="50" y="282" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#ff5a6a">● </tspan><tspan fill="#ff5a6a">API reference</tspan></text>
+<text x="249.0" y="282" text-anchor="end" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" fill="#ff5a6a">4m</text>
+<text x="65.0" y="301" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">⎇ main · Sonnet 5.5</tspan></text>
+<rect x="10" y="332" width="247.0" height="92" rx="6" fill="none" stroke="#5a4c4e" stroke-width="1.2"/>
+<rect x="20" y="326" width="124.5" height="12" fill="#1d1617"/>
+<text x="26" y="336" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0" font-weight="700">Session group 3</tspan></text>
+<rect x="41" y="355" width="5" height="1" fill="#b03e49" fill-opacity="0.95"/>
+<rect x="44" y="356" width="1" height="1" fill="#b03e49" fill-opacity="0.95"/>
+<rect x="43" y="357" width="1" height="1" fill="#b03e49" fill-opacity="0.95"/>
+<rect x="42" y="358" width="1" height="1" fill="#b03e49" fill-opacity="0.95"/>
+<rect x="41" y="359" width="5" height="1" fill="#b03e49" fill-opacity="0.95"/>
+<rect x="36" y="361" width="3" height="1" fill="#b03e49" fill-opacity="0.23"/>
+<rect x="32" y="362" width="2" height="1" fill="#914f3a"/>
+<rect x="37" y="362" width="1" height="1" fill="#b03e49" fill-opacity="0.23"/>
+<rect x="32" y="363" width="2" height="1" fill="#914f3a"/>
+<rect x="34" y="363" width="2" height="1" fill="#b03e49"/>
+<rect x="36" y="363" width="3" height="1" fill="#b03e49" fill-opacity="0.23"/>
+<rect x="22" y="364" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="364" width="14" height="1" fill="#d97757"/>
+<rect x="22" y="365" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="365" width="14" height="1" fill="#d97757"/>
+<rect x="20" y="366" width="5" height="1" fill="#d97757"/>
+<rect x="25" y="366" width="1" height="1" fill="#1b1112"/>
+<rect x="26" y="366" width="2" height="1" fill="#d97757"/>
+<rect x="28" y="366" width="1" height="1" fill="#1b1112"/>
+<rect x="29" y="366" width="4" height="1" fill="#d97757"/>
+<rect x="33" y="366" width="1" height="1" fill="#1b1112"/>
+<rect x="34" y="366" width="2" height="1" fill="#d97757"/>
+<rect x="36" y="366" width="1" height="1" fill="#1b1112"/>
+<rect x="37" y="366" width="5" height="1" fill="#d97757"/>
+<rect x="20" y="367" width="6" height="1" fill="#d97757"/>
+<rect x="26" y="367" width="2" height="1" fill="#1b1112"/>
+<rect x="28" y="367" width="6" height="1" fill="#d97757"/>
+<rect x="34" y="367" width="2" height="1" fill="#1b1112"/>
+<rect x="36" y="367" width="6" height="1" fill="#d97757"/>
+<rect x="22" y="368" width="18" height="1" fill="#bd674c"/>
+<rect x="22" y="369" width="18" height="1" fill="#bd674c"/>
+<text x="50" y="358" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#b03e49">○ </tspan><tspan fill="#c8b8ba">infra</tspan></text>
+<text x="65.0" y="377" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">Terraform plan</tspan></text>
+<rect x="28" y="388" width="2" height="1" fill="#5fbf7a"/>
+<rect x="28" y="389" width="2" height="1" fill="#5fbf7a"/>
+<rect x="30" y="390" width="2" height="1" fill="#914f3a"/>
+<rect x="30" y="391" width="2" height="1" fill="#914f3a"/>
+<rect x="22" y="392" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="392" width="14" height="1" fill="#d97757"/>
+<rect x="22" y="393" width="4" height="1" fill="#ff906c"/>
+<rect x="26" y="393" width="14" height="1" fill="#d97757"/>
+<rect x="18" y="394" width="2" height="1" fill="#ffffff" fill-opacity="0.30"/>
+<rect x="22" y="394" width="6" height="1" fill="#d97757"/>
+<rect x="28" y="394" width="2" height="1" fill="#1b1112"/>
+<rect x="30" y="394" width="6" height="1" fill="#d97757"/>
+<rect x="36" y="394" width="2" height="1" fill="#1b1112"/>
+<rect x="38" y="394" width="2" height="1" fill="#d97757"/>
+<rect x="22" y="395" width="6" height="1" fill="#d97757"/>
+<rect x="28" y="395" width="2" height="1" fill="#1b1112"/>
+<rect x="30" y="395" width="6" height="1" fill="#d97757"/>
+<rect x="36" y="395" width="2" height="1" fill="#1b1112"/>
+<rect x="38" y="395" width="2" height="1" fill="#d97757"/>
+<rect x="20" y="396" width="22" height="1" fill="#d97757"/>
+<rect x="20" y="397" width="22" height="1" fill="#d97757"/>
+<rect x="22" y="398" width="18" height="1" fill="#d97757"/>
+<rect x="18" y="399" width="1" height="1" fill="#ffffff" fill-opacity="0.30"/>
+<rect x="22" y="399" width="18" height="1" fill="#d97757"/>
+<rect x="22" y="400" width="18" height="1" fill="#bd674c"/>
+<rect x="22" y="401" width="18" height="1" fill="#bd674c"/>
+<rect x="24" y="402" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="402" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="402" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="402" width="2" height="1" fill="#914f3a"/>
+<rect x="24" y="403" width="2" height="1" fill="#914f3a"/>
+<rect x="28" y="403" width="2" height="1" fill="#914f3a"/>
+<rect x="32" y="403" width="2" height="1" fill="#914f3a"/>
+<rect x="36" y="403" width="2" height="1" fill="#914f3a"/>
+<text x="50" y="396" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#5fbf7a">ml-pipeline</tspan></text>
+<text x="65.0" y="415" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">Training run</tspan></text>
+<text x="10" y="516" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e3253d">F4</tspan><tspan fill="#9a8a8c"> new  </tspan><tspan fill="#e3253d">F5</tspan><tspan fill="#9a8a8c"> split</tspan></text>
+<text x="10" y="535" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e3253d">drag</tspan><tspan fill="#9a8a8c"> move  </tspan><tspan fill="#e3253d">F1</tspan><tspan fill="#9a8a8c"> find</tspan></text>
+<rect x="269.0" y="36" width="1" height="512" fill="#3a2f31"/>
+<rect x="636.5" y="36" width="1" height="512" fill="#3a2f31"/>
+<rect x="273.0" y="36" width="363.5" height="23" fill="#2a2224"/>
+<text x="281.0" y="51" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524">◆ </tspan><tspan fill="#e8dfe0" font-weight="700">1 api · Deploy flag</tspan></text>
+<text x="628.5" y="51" text-anchor="end" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" fill="#f5a524">needs you 2m</text>
+<rect x="637.5" y="36" width="362.5" height="23" fill="#2a2224"/>
+<text x="645.5" y="51" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0">2 api · Checkout pricing</tspan><tspan fill="#9a8a8c">  ⎇ main</tspan></text>
+<text x="992.0" y="51" text-anchor="end" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" fill="#5fbf7a">working</text>
+<text x="285.0" y="85" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">&gt; </tspan><tspan fill="#e8dfe0">Put the rate limiter behind a flag</tspan></text>
+<text x="285.0" y="123" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Update</tspan><tspan fill="#e8dfe0">(src/limiter.rs)</tspan></text>
+<text x="285.0" y="142" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  42 additions</tspan></text>
+<text x="285.0" y="161" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Bash</tspan><tspan fill="#e8dfe0">(cargo test limiter)</tspan></text>
+<text x="285.0" y="180" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  18 passed; 0 failed</tspan></text>
+<text x="285.0" y="199" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524">● </tspan><tspan fill="#e8dfe0" font-weight="700">Bash</tspan><tspan fill="#e8dfe0">(make deploy-staging)</tspan></text>
+<rect x="279.0" y="214" width="343.5" height="166" rx="6" fill="none" stroke="#f5a524" stroke-opacity="0.7"/>
+<text x="291.0" y="238" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524" font-weight="700">Bash command</tspan></text>
+<text x="291.0" y="257" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">  make deploy-staging</tspan></text>
+<text x="291.0" y="276" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  Deploy the flagged build</tspan></text>
+<text x="291.0" y="314" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">Do you want to proceed?</tspan></text>
+<text x="291.0" y="333" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f5a524" font-weight="700">&gt; 1. Yes</tspan></text>
+<text x="291.0" y="352" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">  2. Yes, and don’t ask again</tspan></text>
+<text x="291.0" y="371" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#e8dfe0">  3. No, and tell Claude what to do</tspan></text>
+<text x="650.5" y="85" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">&gt; </tspan><tspan fill="#e8dfe0">Wire checkout to the pricing API</tspan></text>
+<text x="650.5" y="123" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Read</tspan><tspan fill="#e8dfe0">(src/pages/Checkout.tsx)</tspan></text>
+<text x="650.5" y="142" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  Read 214 lines</tspan></text>
+<text x="650.5" y="161" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Update</tspan><tspan fill="#e8dfe0">(src/pages/Checkout.tsx)</tspan></text>
+<text x="650.5" y="180" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  31 additions, 12 removals</tspan></text>
+<text x="650.5" y="199" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#5fbf7a">● </tspan><tspan fill="#e8dfe0" font-weight="700">Bash</tspan><tspan fill="#e8dfe0">(npm test -- checkout)</tspan></text>
+<text x="650.5" y="218" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">  ⎿  Running…</tspan></text>
+<text x="650.5" y="256" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#d97757">✻ Wiring… </tspan><tspan fill="#9a8a8c">(esc to interrupt)</tspan></text>
+<rect x="644.5" y="482" width="337.5" height="30" rx="6" fill="none" stroke="#6b5f60"/>
+<text x="656.5" y="502" font-family="JetBrains Mono, Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9a8a8c">&gt; </tspan></text>
+<rect x="671.5" y="490" width="7.5" height="15" fill="#e8dfe0" fill-opacity="0.8"/>
 </svg>

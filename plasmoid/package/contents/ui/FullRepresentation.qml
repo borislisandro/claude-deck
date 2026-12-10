@@ -235,7 +235,8 @@ PlasmaExtras.Representation {
                     text: "Claude Deck"
                 }
                 PlasmaComponents3.Label {
-                    text: full.deckRoot.running ? full.deckRoot.deck.summary : i18n("not running")
+                    text: full.deckRoot.running ? full.deckRoot.deck.summary
+                        : full.deckRoot.resident ? i18n("closed, ready") : i18n("not running")
                     opacity: 0.65
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -309,8 +310,20 @@ PlasmaExtras.Representation {
                 Layout.topMargin: Kirigami.Units.gridUnit
                 Layout.bottomMargin: Kirigami.Units.gridUnit
                 iconName: "utilities-terminal"
-                text: full.deckRoot.running ? i18n("No sessions yet") : i18n("Claude Deck is not running")
-                explanation: i18n("Meta+C opens the deck · Meta+Shift+C jumps to whatever is waiting")
+                text: full.deckRoot.running ? i18n("No sessions yet")
+                    : full.deckRoot.resident ? i18n("The deck is closed") : i18n("Claude Deck is not running")
+                explanation: full.deckRoot.running ? i18n("Meta+C opens the deck · Meta+Shift+C jumps to whatever is waiting")
+                    : i18n("Meta+C opens the deck · Meta+Space talks to Claude")
+                helpfulAction: full.deckRoot.running ? null : openDeck
+                Kirigami.Action {
+                    id: openDeck
+                    text: i18n("Open the Deck")
+                    icon.name: "utilities-terminal"
+                    onTriggered: {
+                        full.deckRoot.expanded = false
+                        full.deckRoot.run("toggle")
+                    }
+                }
             }
 
             // A count, not the array, so cards update in place (an armed "Close?" or

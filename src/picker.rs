@@ -1,5 +1,5 @@
 //! The small TUIs that run inside deck panes: the project picker (new session /
-//! restore), the session overview (ctrl+shift+o) and the "close the deck?" dialog.
+//! restore) and the "close the deck?" dialog.
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -16,17 +16,17 @@ use crate::config::{Config, expand_tilde};
 use crate::proto::{self, Request};
 use crate::{daemon, paths};
 
-const ACCENT: Color = Color::Rgb(0xe3, 0x25, 0x3d);
-const MUTED: Color = Color::Rgb(0x9a, 0x8a, 0x8c);
+pub(crate) const ACCENT: Color = Color::Rgb(0xe3, 0x25, 0x3d);
+pub(crate) const MUTED: Color = Color::Rgb(0x9a, 0x8a, 0x8c);
 /// The selected row: a red-tinted band plus an accent bar at its left edge, so it
 /// stands out on any terminal background rather than blending into it.
-const SELECTED_BG: Color = Color::Rgb(0x55, 0x24, 0x2d);
-const SELECTED_BAR: &str = "▌";
-const GREEN: Color = Color::Rgb(0x5f, 0xbf, 0x7a);
-const YELLOW: Color = Color::Rgb(0xf5, 0xa5, 0x24);
-const RED: Color = Color::Rgb(0xff, 0x5a, 0x6a);
-const PURPLE: Color = Color::Rgb(0xb0, 0x4c, 0xff);
-const GREY: Color = Color::Rgb(0x7a, 0x6a, 0x6c);
+pub(crate) const SELECTED_BG: Color = Color::Rgb(0x55, 0x24, 0x2d);
+pub(crate) const SELECTED_BAR: &str = "▌";
+pub(crate) const GREEN: Color = Color::Rgb(0x5f, 0xbf, 0x7a);
+pub(crate) const YELLOW: Color = Color::Rgb(0xf5, 0xa5, 0x24);
+pub(crate) const RED: Color = Color::Rgb(0xff, 0x5a, 0x6a);
+pub(crate) const PURPLE: Color = Color::Rgb(0xb0, 0x4c, 0xff);
+pub(crate) const GREY: Color = Color::Rgb(0x7a, 0x6a, 0x6c);
 
 #[derive(Clone, Debug)]
 enum Entry {
@@ -374,7 +374,7 @@ pub fn pick() -> Result<Picked> {
     Ok(result)
 }
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
+pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
     Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
@@ -398,92 +398,6 @@ pub fn elapsed(now: u64, since: u64) -> String {
         60..3600 => format!("{}m", s / 60),
         _ => format!("{}h{:02}", s / 3600, (s % 3600) / 60),
     }
-}
-
-/// ctrl+shift+o: every session with its state; enter jumps to it.
-pub fn overview() -> Result<()> {
-    let mut terminal = ratatui::init();
-    let mut state = ListState::default().with_selected(Some(0));
-    let result = (|| -> Result<Option<String>> {
-        loop {
-            let v = proto::call(&Request::State, Duration::from_secs(1))?;
-            let now = v["now"].as_u64().unwrap_or(0);
-            let sessions: Vec<Value> = v["sessions"].as_array().cloned().unwrap_or_default();
-            terminal.draw(|f| {
-                let area = centered(f.area(), 100, (sessions.len() as u16 * 2 + 4).max(8));
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(ACCENT))
-                    .title(Line::from(vec![
-                        Span::styled(" ✻ sessions ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("· {} ", v["summary"].as_str().unwrap_or("")), Style::default().fg(MUTED)),
-                    ]));
-                let inner = block.inner(area);
-                f.render_widget(block, area);
-                let items: Vec<ListItem> = sessions
-                    .iter()
-                    .map(|s| {
-                        let st = s["status"].as_str().unwrap_or("");
-                        let seen = s["seen"].as_bool().unwrap_or(true);
-                        let color = status_color(st, seen);
-                        let label = st.replace('_', " ");
-                        let branch = s["branch"].as_str().map(|b| format!(" ⎇ {b}")).unwrap_or_default();
-                        ListItem::new(vec![
-                            Line::from(vec![
-                                Span::styled(if !seen { " ◉ " } else { " ● " }, Style::default().fg(color)),
-                                Span::styled(format!("{} ", s["index"]), Style::default().fg(MUTED)),
-                                Span::styled(format!("{:<22}", s["project"].as_str().unwrap_or("")), Style::default().add_modifier(Modifier::BOLD)),
-                                Span::styled(format!("{label:<10}"), Style::default().fg(color)),
-                                Span::styled(format!("{:>6}", elapsed(now, s["since"].as_u64().unwrap_or(now))), Style::default().fg(MUTED)),
-                                Span::styled(branch, Style::default().fg(MUTED)),
-                            ]),
-                            Line::from(Span::styled(
-                                format!("       {}", s["error"].as_str().or(s["last_action"].as_str()).unwrap_or("")),
-                                Style::default().fg(MUTED),
-                            )),
-                        ])
-                    })
-                    .collect();
-                f.render_stateful_widget(
-                    List::new(items)
-                        .highlight_style(Style::default().bg(SELECTED_BG))
-                        .highlight_symbol(Span::styled(SELECTED_BAR, Style::default().fg(ACCENT))),
-                    inner,
-                    &mut state,
-                );
-            })?;
-            if !event::poll(Duration::from_millis(1000))? {
-                continue;
-            }
-            let Event::Key(k) = event::read()? else { continue };
-            if k.kind != KeyEventKind::Press {
-                continue;
-            }
-            match k.code {
-                KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
-                KeyCode::Up | KeyCode::Char('k') => state.select_previous(),
-                KeyCode::Down | KeyCode::Char('j') => state.select_next(),
-                KeyCode::Char(c @ '1'..='9') => {
-                    let i = c as usize - '1' as usize;
-                    if let Some(s) = sessions.get(i) {
-                        return Ok(s["sid"].as_str().map(String::from));
-                    }
-                }
-                KeyCode::Enter => {
-                    let i = state.selected().unwrap_or(0);
-                    return Ok(sessions.get(i).and_then(|s| s["sid"].as_str().map(String::from)));
-                }
-                _ => {}
-            }
-        }
-    })();
-    ratatui::restore();
-    if let Some(sid) = result? {
-        // The overlay closes when we exit; then focus the chosen pane.
-        let _ = std::process::Command::new(paths::self_exe()).args(["activate", &sid]).spawn();
-    }
-    Ok(())
 }
 
 /// What the "close the deck?" dialog answers with: a user var on its kitty window,
@@ -583,22 +497,8 @@ fn set_user_var(key: &str, value: &str) -> String {
 }
 
 fn base64(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() {
-                ABC[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// The dialog's text above its buttons: what closes, and what that ends.

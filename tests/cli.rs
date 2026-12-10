@@ -65,6 +65,13 @@ impl Env {
         self.dir.join("rt/claude-deck/daemon.sock")
     }
 
+    /// The real daemon, waiting in the background with no deck (no kitty is started).
+    fn start_background(&mut self) {
+        let child = self.cmd(&["daemon", "--background"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        self.daemon = Some(child);
+        wait_for("the daemon socket", || std::os::unix::net::UnixStream::connect(self.sock()).is_ok());
+    }
+
     fn start_demo(&mut self) {
         let child = self.cmd(&["daemon", "--demo"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         self.daemon = Some(child);
@@ -93,6 +100,10 @@ impl Drop for Env {
         if let Some(mut d) = self.daemon.take() {
             let _ = d.kill();
             let _ = d.wait();
+        }
+        // A daemon `start` detached isn't ours to kill: ask it.
+        if std::os::unix::net::UnixStream::connect(self.sock()).is_ok() {
+            let _ = self.run(&["stop"]);
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -274,6 +285,9 @@ fn only_one_daemon_runs() {
 fn quit_stops_the_daemon_and_cleans_up() {
     let mut env = Env::new(QUIET);
     env.start_demo();
+    // Asking first closes nothing by itself (with no deck there is nothing to ask about).
+    env.ok(&["quit", "--ask"]);
+    assert_eq!(env.json(&["watch", "--once"])["running"], true);
     env.ok(&["quit"]);
     let mut d = env.daemon.take().unwrap();
     wait_for("the daemon to exit", || d.try_wait().unwrap().is_some());
@@ -299,7 +313,7 @@ fn doctor_sees_a_running_deck() {
     let mut env = Env::new(QUIET);
     env.start_demo();
     let text = String::from_utf8(env.run(&["doctor"]).stdout).unwrap();
-    assert!(text.contains("✓ deck: running"), "{text}");
+    assert!(text.contains("✓ deck: open"), "{text}");
     assert!(text.contains(&format!("claude-deck {}", env!("CARGO_PKG_VERSION"))));
 }
 
@@ -375,4 +389,147 @@ fn usage_limits_flow_from_the_status_line_and_reset_quietly_when_notifications_a
     // The 5-hour window passes: the daemon forgets it (and would have said so).
     wait_for("the 5-hour window to be forgotten", || env.json(&["watch", "--once"])["usage"].get("five_hour").is_none());
     assert!(env.json(&["watch", "--once"])["usage"].get("seven_day").is_some());
+}
+
+#[test]
+fn a_background_daemon_is_ready_without_a_deck() {
+    let mut env = Env::new(QUIET);
+    env.start_background();
+    // The panel's first long poll ("--since 0") is answered at once, though nothing
+    // has changed yet: until then the island would say it isn't running.
+    let t = Instant::now();
+    let state = env.json(&["watch", "--once", "--since", "0"]);
+    assert!(t.elapsed() < Duration::from_secs(2), "first watch took {:?}", t.elapsed());
+    assert_eq!(state["running"], false, "no deck is open");
+    assert_eq!(state["resident"], true, "but the daemon is there, ready");
+    assert_eq!(state["sessions"].as_array().unwrap().len(), 0);
+    // The panel's long poll blocks on the revision instead of spinning.
+    let rev = state["rev"].as_u64().unwrap().to_string();
+    let t = Instant::now();
+    let mut watch = env.cmd(&["watch", "--once", "--since", &rev]).stdout(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(watch.try_wait().unwrap().is_none(), "returned after {:?} with nothing new", t.elapsed());
+    let _ = watch.kill();
+    let _ = watch.wait();
+    let text = env.ok(&["doctor"]);
+    assert!(text.contains("✓ deck: closed, ready in the background"), "{text}");
+    // Quitting a closed deck leaves the daemon ready.
+    env.ok(&["quit"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(env.daemon.as_mut().unwrap().try_wait().unwrap().is_none(), "still running after quit");
+    // A workspace saved by an earlier deck survives a daemon with none.
+    assert!(!env.dir.join("state/claude-deck/workspace.json").exists(), "nothing written without a deck");
+    // Stop ends it.
+    env.ok(&["stop"]);
+    let mut d = env.daemon.take().unwrap();
+    wait_for("the daemon to exit", || d.try_wait().unwrap().is_some());
+    assert!(!env.sock().exists(), "socket removed");
+    assert!(env.ok(&["stop"]).contains("not running"));
+}
+
+#[test]
+fn without_keep_running_quitting_ends_the_daemon() {
+    let mut env = Env::new(r#"{"notify": false, "sounds": false, "keep_running": false}"#);
+    env.start_background();
+    env.ok(&["quit"]);
+    let mut d = env.daemon.take().unwrap();
+    wait_for("the daemon to exit", || d.try_wait().unwrap().is_some());
+}
+
+#[test]
+fn start_readies_the_daemon_in_the_background() {
+    let env = Env::new(QUIET);
+    env.ok(&["start"]);
+    assert!(std::os::unix::net::UnixStream::connect(env.sock()).is_ok());
+    assert_eq!(env.json(&["watch", "--once"])["running"], false, "started without opening the deck");
+    env.ok(&["start"]); // already running: nothing happens
+    let log = std::fs::read_to_string(env.dir.join("state/claude-deck/daemon.log")).unwrap();
+    assert_eq!(log.matches("listening on").count(), 1, "{log}");
+    env.ok(&["stop"]);
+    wait_for("the daemon to stop", || std::os::unix::net::UnixStream::connect(env.sock()).is_err());
+}
+
+#[test]
+fn autostart_writes_and_removes_the_login_entry() {
+    let env = Env::new(QUIET);
+    let entry = env.dir.join("config/autostart/claude-deck.desktop");
+    assert_eq!(env.ok(&["autostart"]).trim(), "off");
+    assert!(env.ok(&["autostart", "on"]).starts_with("on"));
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let bin = Path::new(BIN).canonicalize().unwrap();
+    assert!(text.contains(&format!("Exec={} start", bin.display())), "{text}");
+    assert!(env.ok(&["doctor"]).contains("✓ autostart"));
+    assert_eq!(env.ok(&["autostart", "off"]).trim(), "off");
+    assert!(!entry.exists());
+    env.ok(&["autostart", "off"]); // already off: fine
+}
+
+/// A stand-in for kitty on PATH: it notes how it was started and its pid, then stays
+/// up like a deck window until killed. Remote control (`kitty @`) fails, as with no deck.
+fn fake_kitty(env: &Env) -> PathBuf {
+    let bin = env.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = \"@\" ] && exit 1\necho \"$*\" >> {log}\necho $$ > {pid}\nexec sleep 600\n",
+        log = env.dir.join("kitty.log").display(),
+        pid = env.dir.join("kitty.pid").display()
+    );
+    let path = bin.join("kitty");
+    std::fs::write(&path, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn the_deck_opens_on_demand_and_closing_it_leaves_the_daemon_ready() {
+    let env = Env::new(QUIET);
+    let bin = fake_kitty(&env);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let mut d = env.cmd(&["daemon", "--background"]).env("PATH", &path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_for("the daemon socket", || std::os::unix::net::UnixStream::connect(env.sock()).is_ok());
+    let kitty_pid = || std::fs::read_to_string(env.dir.join("kitty.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
+    let running = || env.json(&["watch", "--once"])["running"].as_bool();
+
+    // A click on the sleeping island: the deck opens, on the picker.
+    env.ok(&["toggle"]);
+    wait_for("kitty to start", || kitty_pid().is_some());
+    assert_eq!(running(), Some(true));
+    let log = std::fs::read_to_string(env.dir.join("kitty.log")).unwrap();
+    assert!(log.contains("--class claude-deck") && log.contains("pick --exec"), "{log}");
+
+    // Its window closes: the daemon stays, ready, with no deck.
+    let first = kitty_pid().unwrap();
+    std::fs::remove_file(env.dir.join("kitty.pid")).unwrap();
+    unsafe { libc_kill(first, 15) };
+    wait_for("the deck to close", || running() == Some(false));
+    assert!(d.try_wait().unwrap().is_none(), "the daemon outlives the deck");
+
+    // Opening it from a project folder starts a session there as its first pane.
+    let proj = env.dir.join("home/proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    env.ok(&["new", proj.to_str().unwrap()]);
+    wait_for("kitty to start again", || kitty_pid().is_some());
+    let log = std::fs::read_to_string(env.dir.join("kitty.log")).unwrap();
+    let second = log.lines().last().unwrap();
+    assert!(second.contains(&format!("--directory {}", proj.display())) && second.ends_with("run-session"), "{second}");
+
+    // Quit closes the deck (kitty is told to go); the daemon stays.
+    env.ok(&["quit"]);
+    wait_for("the deck to close", || running() == Some(false));
+    assert!(d.try_wait().unwrap().is_none(), "quit keeps the daemon");
+
+    // Stop with the deck open ends both.
+    std::fs::remove_file(env.dir.join("kitty.pid")).unwrap();
+    env.ok(&["toggle"]);
+    wait_for("kitty to start a third time", || kitty_pid().is_some());
+    let third = kitty_pid().unwrap();
+    env.ok(&["stop"]);
+    wait_for("the daemon to exit", || d.try_wait().unwrap().is_some());
+    wait_for("kitty to be told to go", || unsafe { libc_kill(third, 0) } != 0);
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }

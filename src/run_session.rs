@@ -135,6 +135,9 @@ pub fn run(
     }
 
     let mut prompt = prompt.filter(|p| !p.trim().is_empty());
+    // The conversation this pane is on, as last known: what "resume" goes back to
+    // should the daemon not answer when Claude exits.
+    let mut known_id = resume.clone();
     let mut resume_id = resume;
     let mut continue_last = false;
     loop {
@@ -146,9 +149,14 @@ pub fn run(
         } else if std::mem::take(&mut continue_last) {
             cmd.arg("--continue");
         }
-        cmd.args(&extra)
-            .args(prompt.take())
-            .env("CLAUDE_DECK_SID", &sid)
+        cmd.args(&extra);
+        // After "--": an option taking several values (`--add-dir a b`, `--allowedTools …`)
+        // in the extra arguments would swallow the prompt, and a prompt that is one word
+        // like "update" or "doctor" would run that claude subcommand instead.
+        if let Some(p) = prompt.take() {
+            cmd.arg("--").arg(p);
+        }
+        cmd.env("CLAUDE_DECK_SID", &sid)
             .env_remove("KITTY_CONFIG_DIRECTORY");
         for v in PARENT_SESSION_VARS {
             cmd.env_remove(v);
@@ -160,14 +168,23 @@ pub fn run(
                 Some(127)
             }
         };
-        let resp = proto::call(&Request::Exited { sid: sid.clone(), code }, Duration::from_millis(500)).ok();
+        let exited = Request::Exited { sid: sid.clone(), code };
+        // A daemon in the middle of something (an upgrade) gets a second, longer chance.
+        let resp = proto::call(&exited, Duration::from_millis(500))
+            .or_else(|_| proto::call(&exited, Duration::from_secs(2)))
+            .ok();
         let claude_id = resp.and_then(|r| r.get("claude_session_id").and_then(|v| v.as_str()).map(String::from));
+        if claude_id.is_some() {
+            known_id = claude_id;
+        }
         match menu(code) {
-            Next::Resume => match claude_id {
-                Some(id) => resume_id = Some(id),
+            Next::Resume => match &known_id {
+                Some(id) => resume_id = Some(id.clone()),
+                // Never told which conversation: the folder's latest, which another
+                // pane in the same folder may have written since.
                 None => continue_last = true,
             },
-            Next::Fresh => {}
+            Next::Fresh => known_id = None,
             Next::Close => return 0,
         }
     }

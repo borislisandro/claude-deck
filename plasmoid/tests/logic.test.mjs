@@ -118,6 +118,31 @@ test("islandMode takes the richest layout that fits the budget", () => {
     assert.equal(L.islandMode({ sessions: seen, groups, px: 2, cap: 20, budget: 320, chrome: 40, timeWidth: 24 }), "sessions")
 })
 
+test("panelRoom: what the other widgets leave over", () => {
+    // A 1080 panel: a fixed 32 launcher, a title that fills (100 at least), a
+    // flexible spacer, a tray asking for 300 with no preferred set, 4 px gaps.
+    const others = [
+        { fill: false, min: 32, pref: 32 },
+        { fill: true, min: 100, pref: 400 },
+        { fill: true, min: -1, pref: -1 },
+        { fill: false, min: -1, pref: -1, implicit: 300 },
+    ]
+    assert.equal(L.panelRoom(1080, 4, others), 1080 - 32 - 100 - 0 - 300 - 4 * 4)
+    assert.equal(L.panelRoom(500, 0, [{ fill: false, min: 60, pref: 40 }]), 440, "never below a minimum")
+    assert.equal(L.panelRoom(300, 2, []), 300, "alone in the panel")
+    // Panel Colorizer's island margins take room, the island's own included.
+    assert.equal(L.panelRoom(500, 4, [{ fill: false, min: 50, pref: 50, margins: 12 }], 10), 500 - 10 - 62 - 4)
+})
+
+test("islandBudget: the smaller of the screen share and the panel's room", () => {
+    assert.equal(L.islandBudget(216, null), 216, "off a panel: the share alone")
+    assert.equal(L.islandBudget(216, 150.7), 150, "a crowded panel wins")
+    assert.equal(L.islandBudget(384, 900), 384, "a roomy panel: the share, as before")
+    assert.equal(L.islandBudget(0, 150), 150, "no share limit: the panel's still is")
+    assert.equal(L.islandBudget(0, null), 0, "no limit at all: by count alone")
+    assert.equal(L.islandBudget(216, -40), 1, "no room left: still a budget, so it collapses")
+})
+
 test("deckMood sums up the deck for the header critter", () => {
     assert.equal(L.deckMood(false, { working: 2 }), "exited", "deck not running")
     assert.equal(L.deckMood(true, {}), "idle", "no sessions")

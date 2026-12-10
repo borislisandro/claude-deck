@@ -113,7 +113,7 @@ KCM.SimpleKCM {
             from: 0
             to: 100
             stepSize: 5
-            textFromValue: (value, locale) => value === 0 ? i18n("No limit") : i18n("%1% of the screen", value)
+            textFromValue: (value, locale) => value === 0 ? i18n("No cap") : i18n("%1% of the screen", value)
             valueFromText: (text, locale) => /^\D/.test(text) ? 0 : parseInt(text)
         }
         QQC2.Label {
@@ -121,7 +121,7 @@ KCM.SimpleKCM {
             wrapMode: Text.Wrap
             font: Kirigami.Theme.smallFont
             opacity: 0.7
-            text: i18n("Short of room, the island drops the wait times, then shows one critter per tab, then a light per session, then a count per state. A portrait screen gets a leaner island than a wide one.")
+            text: i18n("Short of room, the island drops the wait times, then shows one critter per tab, then a light per session, then a count per state. It also never takes more than the panel has left beside its other widgets, so a portrait screen or a crowded panel gets a leaner island, and the system tray stays in view.")
         }
 
         Item { Kirigami.FormData.isSection: true }

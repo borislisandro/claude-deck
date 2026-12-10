@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, watch};
@@ -23,24 +24,75 @@ use crate::{git, kitty, notify, now_ms, paths, usage};
 const HOOK_EVENTS: &[&str] = &[
     "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
     "PostToolUseFailure", "PermissionRequest", "PermissionDenied", "Notification",
-    "Stop", "StopFailure", "PreCompact", "SubagentStart", "Elicitation", "ElicitationResult",
+    "Stop", "StopFailure", "PreCompact", "SubagentStart", "SubagentStop", "Elicitation",
+    "ElicitationResult",
 ];
 
 struct Shared {
     store: Mutex<Store>,
     rev: watch::Sender<u64>,
-    cfg: Config,
+    cfg: LiveConfig,
     /// Wakes the task that mirrors state into kitty (tab colors, workspace file).
     sync: Notify,
     /// A notification's Open action: the sid to jump to.
     open_tx: mpsc::UnboundedSender<String>,
     usage: Mutex<usage::Tracker>,
+    /// The deck's kitty, while the deck is open.
     kitty_pid: Mutex<Option<u32>>,
-    shutting_down: std::sync::atomic::AtomicBool,
+    /// The deck is closing (or closed, or the daemon exiting): what its panes do now is
+    /// the deck going away, not news, and its workspace is no longer saved.
+    closing: AtomicBool,
+    /// Counts decks opening and closing, so work that waited across one (a workspace
+    /// save) can tell that the deck it was for is gone.
+    epoch: AtomicU64,
+    /// `stop`: exit once the deck has closed, whatever `keep_running` says.
+    stopping: AtomicBool,
+    /// Opening the deck, one at a time: two quick clicks must not start two kittys.
+    deck_lock: tokio::sync::Mutex<()>,
+    /// The Whisper model, kept loaded for voice prompts.
+    stt: crate::voice::SttHost,
+    /// The rails are narrowed to their glyphs (ctrl+shift+b), until toggled back.
+    rail_compact: AtomicBool,
+    /// The rail's width as you set it, in columns; 0: the config's.
+    rail_width: std::sync::atomic::AtomicU16,
     demo: bool,
 }
 
 type Sh = Arc<Shared>;
+
+impl Shared {
+    /// The settings as the config file says now.
+    fn cfg(&self) -> Config {
+        self.cfg.get()
+    }
+
+    fn deck_open(&self) -> bool {
+        self.kitty_pid.locked().is_some()
+    }
+}
+
+/// The config file, read again whenever it changes: the daemon runs for days, and an
+/// edit shouldn't wait for a restart.
+struct LiveConfig(Mutex<(Config, Option<SystemTime>)>);
+
+impl LiveConfig {
+    fn load() -> LiveConfig {
+        LiveConfig(Mutex::new((Config::load(), config_mtime())))
+    }
+
+    fn get(&self) -> Config {
+        let mtime = config_mtime();
+        let mut c = self.0.locked();
+        if c.1 != mtime {
+            *c = (Config::load(), mtime);
+        }
+        c.0.clone()
+    }
+}
+
+fn config_mtime() -> Option<SystemTime> {
+    std::fs::metadata(paths::config_file()).and_then(|m| m.modified()).ok()
+}
 
 /// One saved pane of the workspace.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -182,7 +234,7 @@ pub fn acquire_lock(path: &Path) -> Result<Option<std::fs::File>> {
     }
 }
 
-fn ensure_runtime_dir() -> Result<()> {
+pub fn ensure_runtime_dir() -> Result<()> {
     let dir = paths::runtime_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -190,35 +242,52 @@ fn ensure_runtime_dir() -> Result<()> {
     Ok(())
 }
 
-/// What the deck's first pane runs when the deck starts for a voice prompt.
-#[derive(Debug, Default)]
+/// What the deck's first pane runs when the deck starts: a session in `cwd` (the
+/// project picker when there is none, or it is the home folder), or a session starting
+/// on `prompt` (a voice prompt).
+#[derive(Debug, Default, Clone)]
 pub struct FirstPane {
+    pub cwd: Option<PathBuf>,
     pub prompt: Option<String>,
     /// Extra `claude` arguments (the voice model).
     pub args: Vec<String>,
+    /// The prompted session's id.
+    pub sid: Option<String>,
     /// Start the deck minimized.
     pub minimized: bool,
 }
 
+impl FirstPane {
+    /// The folder kitty starts in and the first pane's command.
+    pub fn command(&self) -> (PathBuf, Vec<String>) {
+        let exe = paths::self_exe().display().to_string();
+        let dir = self.cwd.clone().unwrap_or_else(paths::home);
+        let cmd = if let Some(p) = &self.prompt {
+            prompted_session(p, &self.args, self.sid.as_deref())
+        } else if self.cwd.as_deref().is_some_and(|c| c != paths::home()) {
+            vec![exe, "run-session".into()]
+        } else {
+            vec![exe, "pick".into(), "--exec".into()]
+        };
+        (dir, cmd)
+    }
+}
+
 /// The command of a pane that runs a session starting on `prompt`.
-fn prompted_session(prompt: &str, args: &[String]) -> Vec<String> {
-    let mut cmd = vec![
-        paths::self_exe().display().to_string(),
-        "run-session".into(),
-        "--prompt".into(),
-        prompt.into(),
-        "--".into(),
-    ];
+fn prompted_session(prompt: &str, args: &[String], sid: Option<&str>) -> Vec<String> {
+    let mut cmd = vec![paths::self_exe().display().to_string(), "run-session".into()];
+    if let Some(sid) = sid {
+        cmd.extend(["--sid".into(), sid.into()]);
+    }
+    cmd.extend(["--prompt".into(), prompt.into(), "--".into()]);
     cmd.extend(args.iter().cloned());
     cmd
 }
 
-pub async fn run(
-    cwd: Option<PathBuf>,
-    demo: bool,
-    adopt_kitty: Option<u32>,
-    first_pane: FirstPane,
-) -> Result<()> {
+/// The daemon. Unless `background`, it opens the deck at once, its first pane as
+/// `first_pane` says; in the background it waits to be asked (a click on the island,
+/// Meta+C, a voice prompt). `adopt_kitty`: take over a running deck (an upgrade).
+pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_pane: FirstPane) -> Result<()> {
     ensure_runtime_dir()?;
     // Held until the process exits.
     let Some(_lock) = acquire_lock(&paths::runtime_dir().join("daemon.lock"))? else {
@@ -228,19 +297,23 @@ pub async fn run(
     if UnixStream::connect(&sock).await.is_ok() {
         anyhow::bail!("claude-deck is already running");
     }
+    // The files kitty and Claude read, before anyone can ask for a deck (or an upgrade
+    // can reload kitty from them): a daemon that answers has written them.
+    write_hook_settings()?;
+    kitty::write_config()?;
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
 
-    write_hook_settings()?;
-    kitty::write_config()?;
-
-    let (rev_tx, _) = watch::channel(0u64);
     let (open_tx, mut open_rx) = mpsc::unbounded_channel::<String>();
     // Revisions start at the clock, so a restarted daemon never goes backwards for
-    // a panel still long-polling with the old revision.
+    // a panel still long-polling with the old revision. The long poll waits on the
+    // channel, so it starts there too: at 0, a panel that knows nothing yet ("--since
+    // 0") would wait for the first change, and a daemon waiting in the background
+    // may not see one for hours (the island would say it isn't running meanwhile).
     let mut store = Store::default();
     store.rev = now_ms();
+    let (rev_tx, _) = watch::channel(store.rev);
     if adopt_kitty.is_some() {
         // Taking over from the previous daemon: its sessions were handed over in a file.
         if let Ok(text) = std::fs::read_to_string(handoff_file()) {
@@ -253,12 +326,19 @@ pub async fn run(
     let sh: Sh = Arc::new(Shared {
         store: Mutex::new(store),
         rev: rev_tx,
-        cfg: Config::load(),
+        cfg: LiveConfig::load(),
         sync: Notify::new(),
         open_tx,
         usage: Mutex::new(if demo { usage::Tracker::default() } else { usage::Tracker::load() }),
         kitty_pid: Mutex::new(None),
-        shutting_down: false.into(),
+        // No deck yet; the demo's make-believe one is open from the start.
+        closing: (!demo).into(),
+        epoch: 0.into(),
+        stopping: false.into(),
+        deck_lock: tokio::sync::Mutex::new(()),
+        stt: crate::voice::SttHost::default(),
+        rail_compact: load_rail().1.into(),
+        rail_width: load_rail().0.into(),
         demo,
     });
     write_state_file(&sh);
@@ -267,69 +347,20 @@ pub async fn run(
 
     if demo {
         supervise("demo", sh.clone(), demo_loop);
-    } else if let Some(pid) = adopt_kitty {
-        // Keep the running deck: pick up the new kitty config live and follow its process.
-        *sh.kitty_pid.locked() = Some(pid);
-        let conf = paths::kitty_config_dir().join("kitty.conf").display().to_string();
-        if let Err(e) = kitty::rc(&["load-config", &conf]).await {
-            eprintln!("load-config: {e:#}");
-        }
-        let sh2 = sh.clone();
-        tokio::spawn(async move {
-            while Path::new(&format!("/proc/{pid}")).exists() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            eprintln!("adopted kitty {pid} exited");
-            sh2.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-            shutdown();
-        });
-        changed(&sh, vec![]);
-        // What waited on you at the upgrade gets its notification back, now with a daemon behind it.
-        if sh.cfg.notify {
-            let st = sh.store.locked();
-            for s in st.sessions.iter().filter(|s| !s.seen && s.status.wants_attention()) {
-                notify::session(s, &notify::label(s, &st.sessions), false, sh.open_tx.clone());
-            }
-        }
-        let sids: Vec<String> = sh.store.locked().sessions.iter().map(|s| s.sid.clone()).collect();
-        for sid in sids {
-            spawn_model_refresh(&sh, &sid);
-        }
-        spawn_tab_refresh(&sh);
-        supervise("sync", sh.clone(), sync_loop);
-        supervise("interrupt", sh.clone(), interrupt_loop);
-        supervise("model", sh.clone(), model_loop);
-        supervise("focus", sh.clone(), focus_loop);
-        supervise("background", sh.clone(), background_loop);
-        supervise("layout", sh.clone(), layout_loop);
     } else {
-        archive_workspace();
-        let start_dir = cwd.clone().unwrap_or_else(paths::home);
-        let exe = paths::self_exe().display().to_string();
-        // From a project folder the first pane is a session there; from the desktop
-        // (or $HOME) it is the project picker, which also offers to restore.
-        let first: Vec<String> = if let Some(p) = &first_pane.prompt {
-            prompted_session(p, &first_pane.args)
-        } else if cwd.as_deref().is_some_and(|c| c != paths::home()) {
-            vec![exe, "run-session".into()]
-        } else {
-            vec![exe, "pick".into(), "--exec".into()]
-        };
-        let mut child = kitty::spawn(&start_dir, &first, first_pane.minimized)?;
-        *sh.kitty_pid.locked() = child.id();
-        let sh2 = sh.clone();
-        tokio::spawn(async move {
-            let status = child.wait().await;
-            eprintln!("kitty exited: {status:?}");
-            sh2.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-            shutdown();
-        });
+        if let Some(pid) = adopt_kitty {
+            adopt_deck(&sh, pid).await;
+        } else if !background {
+            spawn_deck(&sh, first_pane)?;
+        }
         supervise("sync", sh.clone(), sync_loop);
         supervise("interrupt", sh.clone(), interrupt_loop);
         supervise("model", sh.clone(), model_loop);
         supervise("focus", sh.clone(), focus_loop);
         supervise("background", sh.clone(), background_loop);
         supervise("layout", sh.clone(), layout_loop);
+        warm_stt(&sh);
+        supervise("stt", sh.clone(), stt_loop);
     }
     supervise("reminder", sh.clone(), reminder_loop);
     supervise("usage", sh.clone(), usage_loop);
@@ -347,13 +378,19 @@ pub async fn run(
         let mut term = signal(SignalKind::terminate()).unwrap();
         let mut int = signal(SignalKind::interrupt()).unwrap();
         tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-        if !sh_sig.demo {
-            save_workspace(&sh_sig);
-        }
+        save_workspace(&sh_sig);
         shutdown();
     });
 
     eprintln!("claude-deck daemon listening on {}", sock.display());
+    if !demo {
+        // A kitty the deck wasn't tested with: say so where you'd look when something's off.
+        tokio::task::spawn_blocking(|| {
+            if let Some((warn, msg)) = crate::kitty_version_warning() {
+                eprintln!("kitty: {msg}{}", if warn { "" } else { " (the deck won't work)" });
+            }
+        });
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let sh = sh.clone();
@@ -368,40 +405,190 @@ pub async fn run(
     }
 }
 
+/// Keep the running deck an upgrade took over: pick up the new kitty config live,
+/// follow its process, and give back what its sessions were owed.
+async fn adopt_deck(sh: &Sh, pid: u32) {
+    *sh.kitty_pid.locked() = Some(pid);
+    sh.closing.store(false, SeqCst);
+    let epoch = sh.epoch.fetch_add(1, SeqCst) + 1;
+    let conf = paths::kitty_config_dir().join("kitty.conf").display().to_string();
+    if let Err(e) = kitty::rc(&["load-config", &conf]).await {
+        eprintln!("load-config: {e:#}");
+    }
+    let sh2 = sh.clone();
+    tokio::spawn(async move {
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        eprintln!("adopted kitty {pid} exited");
+        deck_gone(&sh2, epoch);
+    });
+    changed(sh, vec![]);
+    // What waited on you at the upgrade gets its notification back, now with a daemon behind it.
+    if sh.cfg().notify {
+        let st = sh.store.locked();
+        for s in st.sessions.iter().filter(|s| !s.seen && s.status.wants_attention()) {
+            notify::session(s, &notify::label(s, &st.sessions), false, sh.open_tx.clone());
+        }
+    }
+    let sids: Vec<String> = sh.store.locked().sessions.iter().map(|s| s.sid.clone()).collect();
+    for sid in sids {
+        spawn_model_refresh(sh, &sid);
+    }
+    spawn_tab_refresh(sh);
+}
+
+/// Start the deck's kitty, its first pane as `first` says.
+fn spawn_deck(sh: &Sh, first: FirstPane) -> Result<()> {
+    // Fresh hooks (the binary may have moved, your status line changed) for its sessions.
+    if let Err(e) = write_hook_settings() {
+        eprintln!("hook settings: {e:#}");
+    }
+    archive_workspace();
+    let (dir, cmd) = first.command();
+    let mut child = kitty::spawn(&dir, &cmd, first.minimized)?;
+    *sh.kitty_pid.locked() = child.id();
+    sh.closing.store(false, SeqCst);
+    let epoch = sh.epoch.fetch_add(1, SeqCst) + 1;
+    let sh2 = sh.clone();
+    tokio::spawn(async move {
+        let status = child.wait().await;
+        eprintln!("kitty exited: {status:?}");
+        deck_gone(&sh2, epoch);
+    });
+    // The island wakes up (the picker is open, no sessions yet).
+    sh.store.locked().rev += 1;
+    changed(sh, vec![]);
+    Ok(())
+}
+
+/// Open the deck if it isn't open. True if it had to be started, with `first` as its
+/// first pane; false if it was open already (the caller then does its own thing in it).
+async fn ensure_deck(sh: &Sh, first: FirstPane) -> Result<bool> {
+    if sh.demo {
+        return Ok(false);
+    }
+    let _one_at_a_time = sh.deck_lock.lock().await;
+    // A deck on its way out (quit a moment ago) is let go first: it can't be raised.
+    for _ in 0..40 {
+        if !sh.deck_open() || !sh.closing.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if sh.deck_open() {
+        return Ok(false);
+    }
+    if sh.stopping.load(SeqCst) {
+        anyhow::bail!("claude-deck is stopping");
+    }
+    spawn_deck(sh, first)?;
+    Ok(true)
+}
+
+/// The deck's kitty is gone. A daemon that keeps running forgets the deck's sessions
+/// (the next deck files them into the workspace history) and waits, ready.
+fn deck_gone(sh: &Sh, epoch: u64) {
+    if sh.epoch.load(SeqCst) != epoch {
+        return;
+    }
+    sh.closing.store(true, SeqCst);
+    if sh.stopping.load(SeqCst) || !sh.cfg().keep_running {
+        shutdown();
+    }
+    sh.epoch.fetch_add(1, SeqCst);
+    *sh.kitty_pid.locked() = None;
+    let sids = sh.store.locked().deck_closed();
+    *LAYOUT.locked() = None;
+    TREES.locked().clear();
+    SAVED_TREES.locked().clear();
+    let _ = std::fs::remove_file(paths::kitty_socket());
+    for sid in &sids {
+        notify::dismiss(sid);
+    }
+    changed(sh, vec![]);
+    eprintln!("the deck closed; waiting in the background");
+}
+
+/// Save the workspace and close the deck's kitty (its exit does the rest).
+async fn close_deck(sh: &Sh) {
+    // The latest splits, resized since kitty last said.
+    let _ = tokio::time::timeout(Duration::from_secs(2), refresh_tabs(sh)).await;
+    save_workspace(sh);
+    archive_workspace();
+    sh.closing.store(true, SeqCst);
+    if let Some(pid) = *sh.kitty_pid.locked() {
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+}
+
+/// Load the Whisper model now, so the first voice prompt doesn't wait for it.
+fn warm_stt(sh: &Sh) {
+    let v = sh.cfg().voice;
+    if !v.keep_loaded || !v.stt_command.is_empty() || !crate::voice::python().exists() {
+        return;
+    }
+    let sh = sh.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sh.stt.warm(&crate::voice::SttKey::of(&v)).await {
+            eprintln!("voice: {e:#}");
+        }
+    });
+}
+
+/// The model kept loaded goes once the settings no longer want it kept (until then it
+/// would hold its memory until the daemon restarts).
+async fn stt_loop(sh: Sh) {
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        let v = sh.cfg().voice;
+        if !v.keep_loaded || !v.stt_command.is_empty() {
+            sh.stt.unload();
+        }
+    }
+}
+
+/// Wait for a kitty that was just started to take remote control.
+async fn wait_for_kitty() -> Result<()> {
+    for _ in 0..100 {
+        if kitty::rc(&["ls"]).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the deck's kitty did not start")
+}
+
+/// Every window id in `kitty @ ls` output, in its order.
+pub fn windows_in_ls(ls: &str) -> Vec<u64> {
+    let Ok(v) = serde_json::from_str::<Value>(ls) else { return vec![] };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|os| os["tabs"].as_array().into_iter().flatten())
+        .flat_map(|t| t["windows"].as_array().into_iter().flatten())
+        .filter_map(|w| w["id"].as_u64())
+        .collect()
+}
+
 pub fn handoff_file() -> PathBuf {
     paths::runtime_dir().join("handoff.json")
 }
 
-/// The pid of the deck's kitty, found by its command line.
-pub fn find_deck_kitty() -> Option<u32> {
-    find_process(|args| {
-        args.first().is_some_and(|a| a.ends_with("kitty"))
-            && args.windows(2).any(|w| w[0] == "--class" && w[1] == kitty::APP_ID)
-    })
-}
-
-/// The pid of a running `claude-deck daemon` (other than us).
-pub fn find_daemon() -> Option<u32> {
-    let me = std::process::id();
-    find_process(|args| args.first().is_some_and(|a| a.ends_with("claude-deck")) && args.get(1).is_some_and(|a| a == "daemon"))
-        .filter(|p| *p != me)
-}
-
-fn find_process(matches: impl Fn(&[String]) -> bool) -> Option<u32> {
-    let uid = unsafe { libc::getuid() };
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-        use std::os::unix::fs::MetadataExt;
-        if entry.metadata().map(|m| m.uid() != uid).unwrap_or(true) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-        let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-        if matches(&args) {
-            return Some(pid);
-        }
-    }
-    None
+/// The pid of the process listening on a Unix socket (the kernel's SO_PEERCRED): which
+/// daemon and which kitty are *this* deck's, however many claude-decks run (a test
+/// deck, `doctor --kitty`), where a search by command line could pick another's.
+pub fn socket_owner(path: &std::path::Path) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred and len are valid for the kernel to write the credentials into.
+    let r = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len)
+    };
+    (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
 }
 
 /// Run a background loop for as long as the daemon lives: if it panics, say so and
@@ -464,7 +651,9 @@ fn state_json(sh: &Sh) -> Value {
     let c = st.counts();
     let focused = st.focused_sid();
     json!({
-        "running": true,
+        // The deck is open. The daemon answering at all means it is ready in the background.
+        "running": sh.demo || sh.deck_open(),
+        "resident": true,
         "demo": sh.demo,
         "rev": st.rev,
         "now": now_ms(),
@@ -474,7 +663,80 @@ fn state_json(sh: &Sh) -> Value {
         "unseen": st.sessions.iter().filter(|s| !s.seen).count(),
         "focused_sid": focused,
         "sessions": st.sessions,
+        // The deck's tabs (workspaces) left to right, each with its panes and its rail.
+        "tabs": st.tabs,
+        "focused_window": st.focused_window,
+        // The session pane "this session" means while focus is on the rail or an overlay.
+        "near_window": st.near_session_window(),
     })
+}
+
+/// A compact rail's width: a state glyph and a session number.
+const RAIL_COMPACT: u16 = 6;
+/// The widest a rail may be set.
+const RAIL_MAX: u16 = 100;
+
+/// The rails' width: narrow when compact, else as you set it, else the config's.
+fn rail_width(compact: bool, set: u16, config: u16) -> u16 {
+    if compact {
+        RAIL_COMPACT
+    } else if set > 0 {
+        set.clamp(8, RAIL_MAX)
+    } else {
+        config.max(8)
+    }
+}
+
+/// The width a `rail-width` request asks for, from the one in use now; 0 means the
+/// config's again.
+fn new_rail_width(now: u16, width: Option<u16>, delta: Option<i16>, reset: bool) -> u16 {
+    if reset {
+        return 0;
+    }
+    let want = match (width, delta) {
+        (Some(w), _) => i32::from(w),
+        (None, Some(d)) => i32::from(now) + i32::from(d),
+        (None, None) => i32::from(now),
+    };
+    want.clamp(8, i32::from(RAIL_MAX)) as u16
+}
+
+/// The rail as you last left it: the width you set (0: the config's) and whether it's
+/// narrowed to glyphs. Kept across restarts in rail.json.
+fn load_rail() -> (u16, bool) {
+    let v = std::fs::read_to_string(crate::paths::rail_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    rail_from(&v)
+}
+
+fn rail_from(v: &Value) -> (u16, bool) {
+    let width = v["width"].as_u64().map(|w| w.min(u64::from(RAIL_MAX)) as u16).unwrap_or(0);
+    (width, v["compact"].as_bool().unwrap_or(false))
+}
+
+fn rail_json(width: u16, compact: bool) -> Option<Value> {
+    let mut v = serde_json::Map::new();
+    if width > 0 {
+        v.insert("width".into(), json!(width));
+    }
+    if compact {
+        v.insert("compact".into(), json!(true));
+    }
+    (!v.is_empty()).then_some(Value::Object(v))
+}
+
+fn save_rail(width: u16, compact: bool) {
+    let path = crate::paths::rail_file();
+    let Some(v) = rail_json(width, compact) else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, v.to_string());
 }
 
 /// The compact per-window state the kitty tab bar reads.
@@ -485,12 +747,33 @@ fn write_state_file(sh: &Sh) {
         .iter()
         .filter_map(|s| {
             s.kitty_window.map(|w| {
-                (w.to_string(), json!({ "status": s.status, "seen": s.seen, "since": s.since, "index": s.index, "project": s.project, "model": s.model }))
+                (w.to_string(), json!({ "status": s.status, "seen": s.seen, "since": s.since, "index": s.index, "project": s.project, "title": s.title, "model": s.model, "branch": s.branch }))
             })
         })
         .collect();
-    let body = json!({ "rev": st.rev, "windows": windows }).to_string();
+    let focused = st.focused_window.filter(|w| st.by_window(*w).is_some()).or(st.last_session_window);
+    let rev = st.rev;
     drop(st);
+    let usage: serde_json::Map<String, Value> = sh
+        .usage
+        .locked()
+        .json()
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.get("used")?.clone())))
+        .collect();
+    let rail = sh.cfg().rail;
+    let width = rail_width(sh.rail_compact.load(SeqCst), sh.rail_width.load(SeqCst), rail.width);
+    let body = json!({
+        "rev": rev,
+        "windows": windows,
+        "focused": focused,
+        "usage": usage,
+        // The watcher keeps every tab's rail by this (see watcher.py).
+        "rail": { "enabled": rail.enabled && !sh.demo, "width": width },
+    })
+    .to_string();
     let _ = write_atomic(&paths::runtime_dir().join("state.json"), body.as_bytes());
 }
 
@@ -510,7 +793,9 @@ fn changed(sh: &Sh, transitions: Vec<Transition>) {
     if nothing_waiting {
         notify::dismiss_digest();
     }
+    let cfg = if transitions.is_empty() { None } else { Some(sh.cfg()) };
     for t in transitions {
+        let cfg = cfg.as_ref().expect("loaded for transitions");
         let (session, all, in_deck, looking) = {
             let st = sh.store.locked();
             let session = st.get(&t.sid).cloned();
@@ -521,19 +806,34 @@ fn changed(sh: &Sh, transitions: Vec<Transition>) {
         if t.to.wants_attention() && !t.seen {
             if in_deck {
                 // An older notification for this session (it needed you, now it is done)
-                // would be wrong by now.
+                // would be wrong by now. In the deck its tab says so: no new one.
                 notify::dismiss(&t.sid);
+            }
+            let note = cfg.notify && !in_deck;
+            let sound = cfg.sounds.then(|| if t.to == Status::NeedsYou { cfg.sound_needs_you.clone() } else { cfg.sound_your_turn.clone() });
+            if !note && sound.is_none() {
                 continue;
             }
-            if sh.cfg.notify {
-                notify::session(&s, &notify::label(&s, &all), false, sh.open_tx.clone());
-            }
-            if sh.cfg.sounds {
-                notify::sound(if t.to == Status::NeedsYou { &sh.cfg.sound_needs_you } else { &sh.cfg.sound_your_turn });
-            }
+            let (sh, label, to) = (sh.clone(), notify::label(&s, &all), t.to);
+            tokio::spawn(async move {
+                // Nothing for a session you have on screen: you can see it already.
+                if on_screen(&sh, s.kitty_window).await {
+                    return;
+                }
+                // Looking took a moment: you may have gone to it meanwhile.
+                if !sh.store.locked().get(&s.sid).is_some_and(|now| now.status == to && !now.seen) {
+                    return;
+                }
+                if note {
+                    notify::session(&s, &label, false, sh.open_tx.clone());
+                }
+                if let Some(sound) = sound {
+                    notify::sound(&sound);
+                }
+            });
         } else if t.to == Status::Exited && matches!(t.from, Status::Working | Status::NeedsYou) {
             notify::dismiss(&t.sid);
-            if sh.cfg.notify && !looking {
+            if cfg.notify && !looking {
                 announce_exit(sh, t.sid.clone());
             }
         } else if t.seen || t.to == Status::Working {
@@ -554,7 +854,7 @@ fn announce_exit(sh: &Sh, sid: String) {
     let sh = sh.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if sh.closing.load(SeqCst) {
             return;
         }
         let (session, all, looking) = {
@@ -612,12 +912,18 @@ async fn activate(sh: &Sh, sid: &str, raise: bool) -> Result<Value> {
     Ok(json!({ "ok": true }))
 }
 
-async fn new_session(sh: &Sh, cwd: Option<String>, placement: Placement, pick: bool) -> Result<Value> {
+/// `near_last`: the new pane goes beside the session you were last in (the focused
+/// pane may be the rail), and starts in its folder unless `cwd` says otherwise.
+async fn new_session(sh: &Sh, cwd: Option<String>, placement: Placement, pick: bool, near_last: bool) -> Result<Value> {
     let exe = paths::self_exe().display().to_string();
-    let cwd = cwd.unwrap_or_else(|| paths::home().display().to_string());
+    let (near, near_cwd) = {
+        let st = sh.store.locked();
+        let near = if near_last { st.near_session_window() } else { st.focused_window };
+        (near, near.and_then(|w| st.by_window(w)).map(|s| s.cwd.clone()))
+    };
+    let cwd = cwd.or(near_cwd.filter(|_| near_last)).unwrap_or_else(|| paths::home().display().to_string());
     let cmd: Vec<String> = if pick { vec![exe, "pick".into(), "--exec".into()] } else { vec![exe, "run-session".into()] };
-    let near = sh.store.locked().focused_window;
-    let win = kitty::launch(placement, &cwd, &cmd, near).await?;
+    let win = kitty::launch(placement, &cwd, &cmd, near, false).await?;
     Ok(json!({ "ok": true, "kitty_window": win }))
 }
 
@@ -706,12 +1012,26 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             }
             Ok(json!({ "ok": true }))
         }
-        Request::Order { windows } => {
-            if sh.store.locked().set_order(windows) {
+        Request::Order { windows, tabs, titles } => {
+            // The watcher sends this on every change and again every few seconds (so a
+            // daemon that just started learns the tabs): only a change costs anything.
+            let (moved, renamed) = {
+                let mut st = sh.store.locked();
+                let moved = !tabs.is_empty() && st.tabs != tabs;
+                if moved {
+                    st.tabs = tabs;
+                    st.rev += 1;
+                }
+                (moved, st.set_titles(&titles))
+            };
+            let reordered = sh.store.locked().set_order(windows);
+            if moved || renamed || reordered {
                 changed(sh, vec![]);
             }
-            // Something moved in kitty; find out which tab each pane is in now.
-            spawn_tab_refresh(sh);
+            if moved || reordered {
+                // Something moved in kitty; find out which tab each pane is in now.
+                spawn_tab_refresh(sh);
+            }
             Ok(json!({ "ok": true }))
         }
         Request::State => Ok(state_json(sh)),
@@ -728,12 +1048,16 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true, "lines": lines }))
         }
         Request::Open { cwd } => {
-            if let Some(cwd) = cwd.filter(|c| Path::new(c) != paths::home()) {
+            let cwd = cwd.filter(|c| Path::new(c) != paths::home());
+            if ensure_deck(sh, FirstPane { cwd: cwd.clone().map(PathBuf::from), ..FirstPane::default() }).await? {
+                return Ok(json!({ "ok": true }));
+            }
+            if let Some(cwd) = cwd {
                 let existing = sh.store.locked().sessions.iter().find(|s| s.cwd == cwd).map(|s| s.sid.clone());
                 match existing {
                     Some(sid) => return activate(sh, &sid, true).await,
                     None => {
-                        new_session(sh, Some(cwd), Placement::Tab, false).await?;
+                        new_session(sh, Some(cwd), Placement::Tab, false, false).await?;
                     }
                 }
             }
@@ -741,13 +1065,37 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         Request::Toggle => {
+            if ensure_deck(sh, FirstPane::default()).await? {
+                return Ok(json!({ "ok": true }));
+            }
             kwin::window(Mode::Toggle).await?;
             Ok(json!({ "ok": true }))
         }
-        Request::New { cwd, placement, pick } => {
-            let r = new_session(sh, cwd, placement, pick).await?;
+        Request::New { cwd, placement, pick, near_last } => {
+            // No deck: it opens with this session (or the picker) as its first pane.
+            let first = FirstPane { cwd: if pick { None } else { cwd.clone().map(PathBuf::from) }, ..FirstPane::default() };
+            if ensure_deck(sh, first).await? {
+                return Ok(json!({ "ok": true }));
+            }
+            let r = new_session(sh, cwd, placement, pick, near_last).await?;
             kwin::window(Mode::Activate).await?;
             Ok(r)
+        }
+        Request::RailFocus => {
+            // From a session: into its tab's rail. From the rail: back to the session.
+            let (rail, back) = {
+                let st = sh.store.locked();
+                let here = st.focused_window.or(st.last_session_window);
+                let rail = here.and_then(|w| st.rail_of(w));
+                let on_rail = rail.is_some() && rail == st.focused_window;
+                (rail, on_rail.then(|| st.near_session_window()).flatten())
+            };
+            match (rail, back) {
+                (_, Some(win)) => kitty::kitten(&["focus", &win.to_string()]).await?,
+                (Some(rail), None) => kitty::kitten(&["focus", &rail.to_string()]).await?,
+                (None, None) => return Ok(json!({ "ok": false, "reason": "this tab has no rail" })),
+            };
+            Ok(json!({ "ok": true }))
         }
         Request::Activate { sid, raise } => activate(sh, &sid, raise).await,
         Request::Goto { index } => {
@@ -789,7 +1137,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             match sid {
                 Some(sid) => activate(sh, &sid, raise).await,
                 None => {
-                    if raise {
+                    if raise && !ensure_deck(sh, FirstPane::default()).await? {
                         kwin::window(Mode::Activate).await?;
                     }
                     Ok(json!({ "ok": false, "reason": "nothing is waiting" }))
@@ -805,22 +1153,117 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         Request::UntileTab { tab } => {
-            kitty::kitten(&["untile-tab", &tab.to_string()]).await?;
+            // Every pane but the first into a tab of its own, through public remote
+            // control; the kitten when the watcher hasn't said what the tab holds.
+            let panes = sh.store.locked().tabs.iter().find(|t| t.id == tab).map(|t| t.windows.clone());
+            match panes {
+                Some(panes) => {
+                    for w in panes.iter().skip(1) {
+                        kitty::rc(&["detach-window", &format!("--match=id:{w}"), "--target-tab=new"]).await?;
+                    }
+                }
+                None => {
+                    kitty::kitten(&["untile-tab", &tab.to_string()]).await?;
+                }
+            }
+            spawn_tab_refresh(sh);
             Ok(json!({ "ok": true }))
         }
         Request::Place { sid, next_to, side } => {
             let win = window_of(sh, &sid).context("no such session")?;
-            let win = win.to_string();
             match next_to {
                 Some(dest) => {
-                    let dest = dest.to_string();
                     let side = side.unwrap_or(crate::proto::Side::Right).as_str();
-                    kitty::kitten(&["place", &win, &dest, side]).await?;
+                    kitty::kitten(&["place", &win.to_string(), &dest.to_string(), side]).await?;
                 }
-                None => {
-                    kitty::kitten(&["place", &win, "tab"]).await?;
+                None => to_own_tab(sh, win).await?,
+            }
+            spawn_tab_refresh(sh);
+            Ok(json!({ "ok": true }))
+        }
+        Request::RailWidth { width, delta, reset } => {
+            let now = {
+                let rail = sh.cfg().rail;
+                rail_width(false, sh.rail_width.load(SeqCst), rail.width)
+            };
+            let set = new_rail_width(now, width, delta, reset);
+            sh.rail_width.store(set, SeqCst);
+            sh.rail_compact.store(false, SeqCst);
+            save_rail(set, false);
+            sh.store.locked().rev += 1;
+            changed(sh, vec![]);
+            let rail = sh.cfg().rail;
+            Ok(json!({ "ok": true, "width": rail_width(false, set, rail.width) }))
+        }
+        Request::RailCompact => {
+            let compact = !sh.rail_compact.fetch_xor(true, SeqCst);
+            save_rail(sh.rail_width.load(SeqCst), compact);
+            sh.store.locked().rev += 1;
+            changed(sh, vec![]);
+            Ok(json!({ "ok": true, "compact": sh.rail_compact.load(SeqCst) }))
+        }
+        Request::Layout { name } => {
+            let tab = {
+                let st = sh.store.locked();
+                st.near_session_window().or(st.focused_window).and_then(|w| st.tab_of(w)).map(|(_, t)| t.id)
+            };
+            let tab = tab.map(|t| t.to_string()).unwrap_or_default();
+            let out = if name == "equalize" {
+                kitty::kitten(&["equalize", &tab]).await?
+            } else {
+                kitty::kitten(&["preset", &name, &tab]).await?
+            };
+            if out.starts_with("error") || out == "missing" {
+                anyhow::bail!("layout {name}: {out}");
+            }
+            spawn_tab_refresh(sh);
+            Ok(json!({ "ok": true, "layout": out }))
+        }
+        Request::MoveTo { sid, window, workspace } => {
+            let (win, target) = {
+                let st = sh.store.locked();
+                let pane = window.filter(|w| st.tabs.iter().any(|t| t.windows.contains(w)));
+                let win = match &sid {
+                    Some(sid) => st.get(sid).and_then(|s| s.kitty_window),
+                    None => pane.or_else(|| st.near_session_window()),
+                }
+                .context("no session to move")?;
+                (win, st.move_target(win, workspace))
+            };
+            match target {
+                Err(()) => return Ok(json!({ "ok": false, "reason": "it is in that workspace already" })),
+                Ok(Some(dest)) => {
+                    kitty::kitten(&["place", &win.to_string(), &dest.to_string(), "right"]).await?;
+                }
+                Ok(None) => to_own_tab(sh, win).await?,
+            }
+            spawn_tab_refresh(sh);
+            Ok(json!({ "ok": true }))
+        }
+        Request::GotoWorkspace { n } => {
+            let win = {
+                let st = sh.store.locked();
+                let tab = (n as usize).checked_sub(1).and_then(|i| st.tabs.get(i)).context("no such workspace")?;
+                let last = st.last_session_window.filter(|w| tab.windows.contains(w));
+                last.or_else(|| tab.windows.first().copied()).context("that workspace is empty")?
+            };
+            kitty::kitten(&["focus", &win.to_string()]).await?;
+            let sid = sid_for_window(sh, win);
+            if let Some(sid) = sid {
+                if sh.store.locked().ack_sid(&sid) {
+                    acked(sh, Some(sid));
                 }
             }
+            Ok(json!({ "ok": true }))
+        }
+        Request::PopOut => {
+            let tab = {
+                let st = sh.store.locked();
+                st.near_session_window().or(st.focused_window).and_then(|w| st.tab_of(w)).map(|(_, t)| t.id)
+            };
+            let tab = tab.context("no workspace to move out")?;
+            // Public remote control: the tab, its rail and its splits, into a new OS window.
+            kitty::rc(&["detach-tab", &format!("--match=id:{tab}")]).await?;
             spawn_tab_refresh(sh);
             Ok(json!({ "ok": true }))
         }
@@ -906,7 +1349,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 (waiting_since(&st.sessions, since), st.sessions.clone())
             };
             let n = waiting.len();
-            if sh.cfg.notify {
+            if sh.cfg().notify {
                 notify::digest(&waiting, &all, sh.open_tx.clone());
             }
             Ok(json!({ "ok": true, "waiting": n }))
@@ -917,44 +1360,92 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             prompt,
             args,
             raise,
+            sid,
         } => {
             if sh.demo {
                 anyhow::bail!("not in the demo");
             }
-            let win = kitty::launch(
-                Placement::Tab,
-                &cwd,
-                &prompted_session(&prompt, &args),
-                None,
-            )
-            .await?;
+            // No deck: it starts with this session, minimized unless it is to be raised.
+            let first = FirstPane {
+                cwd: Some(PathBuf::from(&cwd)),
+                prompt: Some(prompt.clone()),
+                args: args.clone(),
+                sid: sid.clone(),
+                minimized: !raise,
+            };
+            if ensure_deck(sh, first).await? {
+                return Ok(json!({ "ok": true }));
+            }
+            let cmd = prompted_session(&prompt, &args, sid.as_deref());
+            let win = kitty::launch(Placement::Tab, &cwd, &cmd, None, !raise).await?;
             if raise {
                 kwin::window(Mode::Activate).await?;
             }
             Ok(json!({ "ok": true, "kitty_window": win }))
         }
-        Request::Quit => {
-            // The latest splits, resized since kitty last said.
-            if !sh.demo {
-                let _ = tokio::time::timeout(Duration::from_secs(2), refresh_tabs(sh)).await;
+        Request::AskQuit => {
+            if sh.demo || !sh.deck_open() {
+                return Ok(json!({ "ok": true }));
             }
-            save_workspace(sh);
-            if !sh.demo {
-                archive_workspace();
+            // kitty's quit, which the watcher turns into the deck's own dialog (or, should
+            // that hook be missing, kitty's prompt): the window comes up to show it.
+            kwin::window(Mode::Activate).await?;
+            kitty::rc(&["action", "quit"]).await?;
+            Ok(json!({ "ok": true }))
+        }
+        Request::Quit | Request::Stop => {
+            let stop = matches!(req, Request::Stop);
+            if stop {
+                sh.stopping.store(true, SeqCst);
             }
-            sh.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(pid) = *sh.kitty_pid.locked() {
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if sh.demo || !sh.deck_open() {
+                // Nothing to close. Without a deck the daemon stays only to keep running.
+                if stop || sh.demo || !sh.cfg().keep_running {
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        shutdown();
+                    });
+                }
+                return Ok(json!({ "ok": true }));
             }
-            if sh.demo {
+            close_deck(sh).await;
+            if stop {
+                // kitty's exit ends the daemon; should kitty hang, it ends anyway.
                 tokio::spawn(async {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
                     shutdown();
                 });
             }
             Ok(json!({ "ok": true }))
         }
+        Request::SttWarm { model, language, device } => {
+            if sh.demo || !sh.cfg().voice.keep_loaded {
+                anyhow::bail!("the deck doesn't keep the speech model loaded");
+            }
+            sh.stt.warm(&crate::voice::SttKey { model, language, device }).await?;
+            Ok(json!({ "ok": true }))
+        }
+        Request::Transcribe { wav, hint, model, language, device } => {
+            let key = crate::voice::SttKey { model, language, device };
+            let text = sh.stt.transcribe(&key, Path::new(&wav), &hint).await?;
+            Ok(json!({ "ok": true, "text": text }))
+        }
     }
+}
+
+/// Move a pane out into a tab of its own (nothing if it's alone in its tab already),
+/// through kitty's public remote control; the kitten only if that fails.
+async fn to_own_tab(sh: &Sh, win: u64) -> Result<()> {
+    let alone = sh.store.locked().tab_of(win).is_some_and(|(_, t)| t.windows.len() < 2);
+    if alone {
+        return Ok(());
+    }
+    let r = kitty::rc(&["detach-window", &format!("--match=id:{win}"), "--target-tab=new"]).await;
+    if let Err(e) = r {
+        eprintln!("detach-window: {e:#}; asking the kitten");
+        kitty::kitten(&["place", &win.to_string(), "tab"]).await?;
+    }
+    Ok(())
 }
 
 async fn close_window(win: u64, status: Status) -> Result<Value> {
@@ -967,6 +1458,23 @@ async fn close_window(win: u64, status: Status) -> Result<Value> {
 /// Reopen a closed workspace (`index` 0: the one the last deck closed with): each
 /// saved tab again, its panes split as they were, each resuming its Claude conversation.
 async fn restore(sh: &Sh, index: usize) -> Result<Value> {
+    // With the deck closed it opens on the picker, which the restored tabs then replace.
+    let picker = if ensure_deck(sh, FirstPane::default()).await? {
+        wait_for_kitty().await?;
+        kitty::rc(&["ls"]).await.ok().and_then(|ls| windows_in_ls(&ls).first().copied())
+    } else {
+        None
+    };
+    let r = restore_into_deck(sh, index).await;
+    if let (Some(win), Ok(v)) = (picker, &r) {
+        if v["opened"].as_u64().unwrap_or(0) > 0 {
+            let _ = kitty::rc(&["close-window", &format!("--match=id:{win}")]).await;
+        }
+    }
+    r
+}
+
+async fn restore_into_deck(sh: &Sh, index: usize) -> Result<Value> {
     let Some(saved) = load_history().into_iter().nth(index).map(|w| w.sessions) else {
         return Ok(json!({ "ok": false, "reason": "no saved workspace" }));
     };
@@ -989,7 +1497,7 @@ async fn restore(sh: &Sh, index: usize) -> Result<Value> {
                 cmd.extend(["--resume".into(), id.clone()]);
             }
             let placement = if last_win.is_some() { Placement::Vsplit } else { Placement::Tab };
-            match kitty::launch(placement, &s.cwd, &cmd, last_win).await {
+            match kitty::launch(placement, &s.cwd, &cmd, last_win, false).await {
                 Ok(w) => {
                     last_win = Some(w);
                     wins.push(Some(w));
@@ -1067,7 +1575,8 @@ pub fn still_closed(saved: &[SavedSession], open: &[Session]) -> Vec<SavedSessio
 }
 
 fn save_workspace(sh: &Sh) {
-    if sh.demo {
+    // With no deck there is nothing to save, and an empty list would wipe the last one.
+    if sh.demo || !sh.deck_open() {
         return;
     }
     let layout = LAYOUT.locked().clone().unwrap_or_default();
@@ -1192,12 +1701,12 @@ async fn layout_loop(sh: Sh) {
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
         tick.tick().await;
-        if sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if sh.closing.load(SeqCst) {
             continue;
         }
         refresh_tabs(&sh).await;
         let (now, saved) = (TREES.locked().clone(), SAVED_TREES.locked().clone());
-        if now != saved && tree_panes(&now) == tree_panes(&saved) && !sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if now != saved && tree_panes(&now) == tree_panes(&saved) && !sh.closing.load(SeqCst) {
             // Only sizes or directions changed: panes opening or closing (perhaps the
             // whole deck quitting) are saved by the sync loop, once that has settled.
             save_workspace(&sh);
@@ -1334,19 +1843,40 @@ async fn model_loop(sh: Sh) {
 async fn sync_loop(sh: Sh) {
     let mut applied: HashMap<TintTarget, &'static str> = HashMap::new();
     let mut last_sessions: Vec<(String, Option<u64>, Option<String>)> = vec![];
+    let mut deck_epoch = 0;
+    let mut border: Option<&'static str> = None;
     loop {
         sh.sync.notified().await;
         // Coalesce bursts (a tool call fires Pre and Post within milliseconds).
         tokio::time::sleep(Duration::from_millis(120)).await;
-        if sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if sh.closing.load(SeqCst) {
             continue;
+        }
+        let epoch = sh.epoch.load(SeqCst);
+        if epoch != deck_epoch {
+            // Another deck: a new kitty numbers its tabs from 1 again, none tinted yet.
+            deck_epoch = epoch;
+            applied.clear();
+            last_sessions.clear();
+            border = None;
+        }
+        // The focused pane's border takes its session's state color.
+        let want_border = {
+            let st = sh.store.locked();
+            border_color(st.focused_window.and_then(|w| st.by_window(w)))
+        };
+        if border != Some(want_border) {
+            let r = kitty::rc(&["set-colors", "--all", "--configured", &format!("active_border_color={want_border}")]).await;
+            if r.is_ok() {
+                border = Some(want_border);
+            }
         }
         let (wanted, sessions) = {
             let st = sh.store.locked();
             let sessions: Vec<_> = st.sessions.iter().map(|s| (s.sid.clone(), s.kitty_window, s.claude_session_id.clone())).collect();
             (tab_tints(&st.sessions), sessions)
         };
-        if sh.cfg.color_tabs {
+        if sh.cfg().color_tabs {
             // Untint first what no longer wants it (its session left the tab or closed),
             // then tint, so a session dragged into another tab leaves no stale color behind.
             let stale: Vec<TintTarget> = applied.keys().filter(|t| !wanted.contains_key(t)).copied().collect();
@@ -1370,7 +1900,11 @@ async fn sync_loop(sh: Sh) {
             // A pane closing may be the whole deck quitting; wait to be sure before
             // dropping it from the saved workspace.
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            if !sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            // Every pane gone is what a kitty taking its time to quit (a logout) looks
+            // like too; a deck closed on purpose saves for itself (close_deck), so the
+            // last workspace is only kept here, never emptied.
+            let any_left = sh.store.locked().sessions.iter().any(|s| s.status != Status::Exited);
+            if any_left && !sh.closing.load(SeqCst) && sh.epoch.load(SeqCst) == epoch {
                 save_workspace(&sh);
             }
         }
@@ -1378,6 +1912,20 @@ async fn sync_loop(sh: Sh) {
 }
 
 const NO_TINT: &str = "NONE";
+
+/// The focused pane's border: its session's state color, or the deck's accent for a
+/// pane that isn't a session (a picker, a shell, the rail).
+pub fn border_color(s: Option<&Session>) -> &'static str {
+    match s.map(|s| (s.status, s.seen)) {
+        Some((Status::Working, _)) => "#5fbf7a",
+        Some((Status::NeedsYou, _)) => "#f5a524",
+        Some((Status::YourTurn, false)) => "#ff5a6a",
+        Some((Status::YourTurn, true)) => "#a8505a",
+        Some((Status::Background, _)) => "#b04cff",
+        Some((Status::Exited, _)) => "#7a6a6c",
+        None => "#d97757",
+    }
+}
 
 /// What a tab tint is applied to: the kitty tab, or, before the daemon knows the
 /// pane's tab, the tab holding that pane.
@@ -1473,7 +2021,13 @@ async fn interrupt_loop(sh: Sh) {
                     let len = meta.len();
                     let prev = sizes.insert(sid.clone(), len);
                     if prev != Some(len) {
-                        let turn = transcript_turn(Path::new(path)).unwrap_or(Turn::NotYet);
+                        // Off the async workers: a long transcript can take a while to read.
+                        let p = path.clone();
+                        let turn = tokio::task::spawn_blocking(move || transcript_turn(Path::new(&p)))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(Turn::NotYet);
                         // A waiting session's interrupt may already be in the file when it
                         // is first looked at; a working one's can only come later (what is
                         // there at first is the last turn's).
@@ -1507,11 +2061,16 @@ async fn interrupt_loop(sh: Sh) {
 
 /// The kitty window that has keyboard focus, from `kitty @ ls`. `None` inside the
 /// `Some`: kitty is not the focused app. The outer `None`: the output made no sense.
+/// kitty marks the last focused pane of *every* tab "is_focused", so only the tab that
+/// shows counts (else, from the first tab, the second one's pane would win).
 pub fn focused_in_ls(ls: &str) -> Option<Option<u64>> {
     let v: Value = serde_json::from_str(ls).ok()?;
     let mut found = None;
     for os in v.as_array()? {
         for tab in os.get("tabs").and_then(Value::as_array).into_iter().flatten() {
+            if tab.get("is_active").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
             for w in tab.get("windows").and_then(Value::as_array).into_iter().flatten() {
                 if w.get("is_focused").and_then(Value::as_bool) == Some(true) {
                     found = w.get("id").and_then(Value::as_u64);
@@ -1520,6 +2079,48 @@ pub fn focused_in_ls(ls: &str) -> Option<Option<u64>> {
         }
     }
     Some(found)
+}
+
+/// Where a pane stands, from `kitty @ ls`: whether it is drawn (its tab is the one
+/// showing, and no stack layout puts another pane over it), and whether kitty has the
+/// keyboard. None: no such pane.
+#[derive(Debug, PartialEq)]
+pub struct PaneView {
+    pub drawn: bool,
+    pub kitty_focused: bool,
+}
+
+pub fn pane_view_in_ls(ls: &str, win: u64) -> Option<PaneView> {
+    let v: Value = serde_json::from_str(ls).ok()?;
+    let yes = |o: &Value, k: &str| o.get(k).and_then(Value::as_bool) == Some(true);
+    for os in v.as_array()? {
+        for tab in os.get("tabs").and_then(Value::as_array).into_iter().flatten() {
+            for w in tab.get("windows").and_then(Value::as_array).into_iter().flatten() {
+                if w.get("id").and_then(Value::as_u64) == Some(win) {
+                    let stacked = tab.get("layout").and_then(Value::as_str) == Some("stack");
+                    return Some(PaneView {
+                        drawn: yes(tab, "is_active") && (!stacked || yes(w, "is_active")),
+                        kitty_focused: yes(os, "is_focused"),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a session is on screen right now: its pane is drawn, and the deck window is
+/// in front of you, because it has the keyboard or (KWin says) it is shown on this
+/// desktop, not minimized and not mostly covered. In doubt, it is not: a notification
+/// too many beats one never sent.
+async fn on_screen(sh: &Sh, win: Option<u64>) -> bool {
+    let Some(win) = win.filter(|_| !sh.demo) else { return false };
+    let Ok(ls) = kitty::rc(&["ls"]).await else { return false };
+    match pane_view_in_ls(&ls, win) {
+        Some(PaneView { drawn: true, kitty_focused: true }) => true,
+        Some(PaneView { drawn: true, kitty_focused: false }) => kwin::deck_shown().await.unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Focus reports from the watcher are fire-and-forget (kitty must never wait for us), so
@@ -1533,7 +2134,7 @@ async fn focus_loop(sh: Sh) {
     let mut suspect: Option<(Option<u64>, Option<u64>)> = None;
     loop {
         tick.tick().await;
-        if sh.demo || sh.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if sh.demo || sh.closing.load(SeqCst) {
             continue;
         }
         let (believed, matters) = {
@@ -1805,26 +2406,49 @@ pub fn reminders_due(
     (due, phone_due)
 }
 
+/// A session the background loop looks in on: what it needs to see what still runs.
+struct BgWatched {
+    sid: String,
+    pid: Option<u32>,
+    win: Option<u64>,
+    transcript: Option<String>,
+    agent_ids: Vec<String>,
+}
+
 /// Follow the sessions waiting on background work: what still runs, and when it has
 /// all finished without Claude picking up, that it is your turn after all.
 async fn background_loop(sh: Sh) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tick.tick().await;
-        // (sid, claude pid, pane, has background agents)
-        let waiting: Vec<(String, Option<u32>, Option<u64>, bool)> = {
+        let waiting: Vec<BgWatched> = {
             let st = sh.store.locked();
             st.sessions
                 .iter()
                 .filter(|s| s.status == Status::Background)
-                .map(|s| (s.sid.clone(), s.claude_pid, s.kitty_window, !s.bg_agents.is_empty()))
+                .map(|s| BgWatched {
+                    sid: s.sid.clone(),
+                    pid: s.claude_pid,
+                    win: s.kitty_window,
+                    transcript: s.transcript_path.clone(),
+                    agent_ids: s.bg_agents.iter().map(|a| a.id.clone()).collect(),
+                })
                 .collect()
         };
         if waiting.is_empty() {
             continue;
         }
-        let mut looked: Vec<(String, Vec<String>, bool)> = vec![];
-        for (sid, pid, win, agents) in waiting {
+        let mut looked: Vec<(String, Vec<String>, Vec<String>, bool)> = vec![];
+        for BgWatched { sid, pid, win, transcript, agent_ids } in waiting {
+            // An agent that handed its report back is not running, whatever its hooks said.
+            let done = match transcript {
+                Some(t) if !agent_ids.is_empty() => {
+                    let ids = agent_ids.clone();
+                    tokio::task::spawn_blocking(move || crate::procs::finished_agents(&t, &ids)).await.unwrap_or_default()
+                }
+                _ => vec![],
+            };
+            let agents = agent_ids.iter().any(|id| !done.contains(id));
             let shells = match pid {
                 Some(pid) => tokio::task::spawn_blocking(move || crate::procs::background_shells(pid)).await.unwrap_or_default(),
                 None => vec![],
@@ -1838,13 +2462,14 @@ async fn background_loop(sh: Sh) {
                     }
                 }
             }
-            looked.push((sid, shells, busy));
+            looked.push((sid, done, shells, busy));
         }
         let now = now_ms();
         let (mut any, mut ts) = (false, vec![]);
         {
             let mut st = sh.store.locked();
-            for (sid, shells, busy) in looked {
+            for (sid, done, shells, busy) in looked {
+                st.forget_agents(&sid, &done);
                 let (moved, t) = st.settle(&sid, shells, busy, now);
                 any |= moved;
                 ts.extend(t);
@@ -1868,8 +2493,9 @@ async fn reminder_loop(sh: Sh) {
     loop {
         tick.tick().await;
         let now = now_ms();
-        let remind = sh.cfg.remind_after_min.saturating_mul(60_000);
-        let phone = sh.cfg.kdeconnect_after_min.saturating_mul(60_000);
+        let cfg = sh.cfg();
+        let remind = cfg.remind_after_min.saturating_mul(60_000);
+        let phone = cfg.kdeconnect_after_min.saturating_mul(60_000);
         let (due, phone_due, all);
         {
             let mut st = sh.store.locked();
@@ -1880,11 +2506,14 @@ async fn reminder_loop(sh: Sh) {
             all = st.sessions.clone();
         }
         for s in due {
-            if sh.cfg.notify {
+            if cfg.notify && !on_screen(&sh, s.kitty_window).await {
                 notify::session(&s, &notify::label(&s, &all), true, sh.open_tx.clone());
             }
         }
         for s in phone_due {
+            if on_screen(&sh, s.kitty_window).await {
+                continue;
+            }
             notify::kdeconnect(format!("Claude: {} — {} ({} min)", notify::label(&s, &all), s.status.label(), now.saturating_sub(s.since) / 60_000));
         }
     }
@@ -1897,10 +2526,11 @@ async fn usage_loop(sh: Sh) {
     loop {
         tick.tick().await;
         let now = now_ms();
+        let cfg = sh.cfg();
         let (resets, others, moved) = {
             let mut t = sh.usage.locked();
             let before = t.clone();
-            let resets = t.due(now, sh.cfg.usage_reset_min_percent as f64, 60 * 60_000);
+            let resets = t.due(now, cfg.usage_reset_min_percent as f64, 60 * 60_000);
             let others: Vec<_> = usage::Kind::ALL.iter().filter_map(|k| t.get(*k).map(|w| (*k, w))).collect();
             // Windows that reset quietly are forgotten too.
             let moved = *t != before;
@@ -1925,13 +2555,13 @@ async fn usage_loop(sh: Sh) {
 The {} limit reset too.", r.kind.long()));
         }
         eprintln!("usage: {summary}");
-        if sh.cfg.notify && sh.cfg.notify_usage_reset {
+        if cfg.notify && cfg.notify_usage_reset {
             notify::usage_reset(summary.clone(), body);
         }
-        if sh.cfg.sounds && sh.cfg.notify_usage_reset {
-            notify::sound(&sh.cfg.sound_usage_reset);
+        if cfg.sounds && cfg.notify_usage_reset {
+            notify::sound(&cfg.sound_usage_reset);
         }
-        if sh.cfg.kdeconnect_after_min > 0 && sh.cfg.notify_usage_reset {
+        if cfg.kdeconnect_after_min > 0 && cfg.notify_usage_reset {
             notify::kdeconnect(summary);
         }
     }
@@ -2008,7 +2638,56 @@ async fn demo_loop(sh: Sh) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rail_widths_you_set_win_until_reset() {
+        assert_eq!(rail_width(false, 0, 28), 28, "the config's");
+        assert_eq!(rail_width(false, 40, 28), 40, "yours");
+        assert_eq!(rail_width(true, 40, 28), RAIL_COMPACT);
+        assert_eq!(rail_width(false, 500, 28), RAIL_MAX);
+        assert_eq!(new_rail_width(28, Some(40), None, false), 40);
+        assert_eq!(new_rail_width(28, None, Some(4), false), 32);
+        assert_eq!(new_rail_width(10, None, Some(-8), false), 8, "never narrower than 8");
+        assert_eq!(new_rail_width(40, None, None, true), 0, "reset: the config's again");
+    }
+
+    #[test]
+    fn the_rail_is_kept_as_you_left_it() {
+        for (width, compact) in [(40, false), (0, true), (36, true)] {
+            let v = rail_json(width, compact).unwrap();
+            assert_eq!(rail_from(&v), (width, compact));
+        }
+        assert_eq!(rail_json(0, false), None, "nothing of yours: no file");
+        assert_eq!(rail_from(&json!({ "width": 40 })), (40, false), "a file from before compact was kept");
+        assert_eq!(rail_from(&Value::Null), (0, false));
+    }
+
+    #[test]
+    fn a_socket_names_the_process_listening_on_it() {
+        let dir = std::env::temp_dir().join(format!("cd-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let _ = std::fs::remove_file(&path);
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(socket_owner(&path), Some(std::process::id()));
+        assert_eq!(socket_owner(&dir.join("none.sock")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
+
+    #[test]
+    fn the_focused_border_takes_the_sessions_color() {
+        let mut st = Store::default();
+        st.register("a", Some(3), "/p", 1);
+        let mut s = st.get("a").unwrap().clone();
+        assert_eq!(border_color(Some(&s)), "#a8505a", "a new session: your turn, seen");
+        s.seen = false;
+        assert_eq!(border_color(Some(&s)), "#ff5a6a");
+        s.status = Status::NeedsYou;
+        assert_eq!(border_color(Some(&s)), "#f5a524");
+        assert_eq!(border_color(None), "#d97757", "a pane that isn't a session: the accent");
+    }
 
     #[test]
     fn detects_interrupt_at_transcript_end() {
@@ -2092,6 +2771,21 @@ mod tests {
     }
 
     #[test]
+    fn every_event_the_state_machine_reads_is_registered() {
+        // An event Claude isn't told to send never arrives, however well it is handled:
+        // without SubagentStop, a turn that used a subagent ended purple, not red.
+        let read = [
+            "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+            "PostToolUseFailure", "PermissionRequest", "PermissionDenied", "Notification",
+            "Stop", "StopFailure", "PreCompact", "SubagentStart", "SubagentStop",
+            "Elicitation", "ElicitationResult",
+        ];
+        for ev in read {
+            assert!(HOOK_EVENTS.contains(&ev), "{ev} is handled in state.rs but not registered");
+        }
+    }
+
+    #[test]
     fn hook_command_survives_the_shell() {
         // Claude runs the command through sh; a quote or space in the path must not break it.
         let exe = "/tmp/it's a dir/claude-deck";
@@ -2161,6 +2855,34 @@ mod tests {
         }));
         assert!(again.is_some(), "free again once the holder is gone");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_first_pane_follows_why_the_deck_opened() {
+        let exe = paths::self_exe().display().to_string();
+        let (dir, cmd) = FirstPane::default().command();
+        assert_eq!((dir, cmd), (paths::home(), vec![exe.clone(), "pick".into(), "--exec".into()]), "a click: the picker");
+        let home = FirstPane { cwd: Some(paths::home()), ..FirstPane::default() };
+        assert_eq!(home.command().1[1], "pick", "the home folder is no project");
+        let proj = FirstPane { cwd: Some("/p/api".into()), ..FirstPane::default() };
+        assert_eq!(proj.command(), (PathBuf::from("/p/api"), vec![exe.clone(), "run-session".into()]));
+        let voice = FirstPane {
+            cwd: Some(paths::home()),
+            prompt: Some("fix it".into()),
+            args: vec!["--model".into(), "sonnet".into()],
+            sid: Some("s1".into()),
+            minimized: true,
+        };
+        assert_eq!(voice.command().1[1..], ["run-session", "--sid", "s1", "--prompt", "fix it", "--", "--model", "sonnet"], "a voice prompt, even from home");
+        assert_eq!(prompted_session("hi", &[], None)[1..], ["run-session", "--prompt", "hi", "--"]);
+    }
+
+    #[test]
+    fn lists_kittys_windows_in_order() {
+        let ls = r#"[{"tabs":[{"windows":[{"id":1},{"id":4}]},{"windows":[{"id":2}]}]},{"tabs":[{"windows":[{"id":9}]}]}]"#;
+        assert_eq!(windows_in_ls(ls), vec![1, 4, 2, 9]);
+        assert!(windows_in_ls("not json").is_empty());
+        assert!(windows_in_ls("[]").is_empty());
     }
 
     #[test]
@@ -2480,6 +3202,39 @@ mod tests {
         assert_eq!(focused_in_ls("[]"), Some(None));
         assert_eq!(focused_in_ls("not json"), None);
         assert_eq!(focused_in_ls("{}"), None);
+        // kitty says "is_focused" for the last pane of a tab that isn't showing, too.
+        let tabs = |showing: u64| {
+            json!([{"id": 1, "is_focused": true, "tabs": [
+                {"id": 2, "is_active": showing == 2, "windows": [{"id": 5, "is_focused": true}]},
+                {"id": 3, "is_active": showing == 3, "windows": [{"id": 6, "is_focused": true}]}]}]).to_string()
+        };
+        assert_eq!(focused_in_ls(&tabs(2)), Some(Some(5)), "the first tab shows");
+        assert_eq!(focused_in_ls(&tabs(3)), Some(Some(6)));
+    }
+
+    #[test]
+    fn a_pane_is_on_screen_only_in_the_tab_that_shows() {
+        // Tab 2 shows panes 5 and 6 side by side (6 focused); tab 3, behind it, holds 7.
+        let ls = |focused: bool, layout: &str| {
+            json!([{"id": 1, "is_focused": focused, "tabs": [
+                {"id": 2, "is_active": true, "layout": layout, "windows": [
+                    {"id": 5, "is_active": false}, {"id": 6, "is_active": true}]},
+                {"id": 3, "is_active": false, "layout": "splits", "windows": [
+                    {"id": 7, "is_active": true}]}]}]).to_string()
+        };
+        let view = |drawn, kitty_focused| Some(PaneView { drawn, kitty_focused });
+        // The pane beside the one you type in is on screen too.
+        assert_eq!(pane_view_in_ls(&ls(true, "splits"), 5), view(true, true));
+        assert_eq!(pane_view_in_ls(&ls(true, "splits"), 6), view(true, true));
+        // A tab behind is not, whatever its own active pane.
+        assert_eq!(pane_view_in_ls(&ls(true, "splits"), 7), view(false, true));
+        // Zoomed in (stack): only the active pane shows.
+        assert_eq!(pane_view_in_ls(&ls(true, "stack"), 5), view(false, true));
+        assert_eq!(pane_view_in_ls(&ls(true, "stack"), 6), view(true, true));
+        // Another app has the keyboard: drawn, but whether you see it is KWin's to say.
+        assert_eq!(pane_view_in_ls(&ls(false, "splits"), 5), view(true, false));
+        assert_eq!(pane_view_in_ls(&ls(true, "splits"), 99), None);
+        assert_eq!(pane_view_in_ls("not json", 5), None);
     }
 
     #[test]

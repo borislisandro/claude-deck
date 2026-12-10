@@ -5,9 +5,13 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+# Already there through zbus: the rail sends its critters to kitty as base64.
+base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2.191"
 notify-rust = "4.18.2"
+# Already there through notify-rust: KWin scripts answer the daemon over D-Bus.
+zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
 ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
