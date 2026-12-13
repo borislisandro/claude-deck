@@ -39,21 +39,34 @@ fn parent_of(proc: &Path, pid: u32) -> Option<u32> {
 
 /// The commands of the Bash tool shells running under the claude process `pid`,
 /// oldest first. Empty if the process is gone.
+///
+/// A shell need not be `pid`'s own child: a conversation sent to the background runs on
+/// in a `claude bg-spare` under the `claude daemon` that `pid` started, and its shells hang
+/// there. So this looks through all of `pid`'s descendants, but not inside a tool shell
+/// (its subshells carry the same command line, and are part of that one command).
 pub fn background_shells(pid: u32) -> Vec<String> {
     background_shells_in(Path::new("/proc"), pid)
 }
 
 fn background_shells_in(proc: &Path, pid: u32) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(proc) else { return vec![] };
-    let mut found: Vec<(u32, String)> = dir
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|child| parent_of(proc, *child) == Some(pid))
-        .filter_map(|child| {
-            let raw = std::fs::read(proc.join(child.to_string()).join("cmdline")).ok()?;
-            Some((child, tool_command(&raw)?))
-        })
-        .collect();
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for child in dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()) {
+        if let Some(parent) = parent_of(proc, child) {
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    let mut found: Vec<(u32, String)> = vec![];
+    let mut todo = vec![pid];
+    while let Some(p) = todo.pop() {
+        for &child in children.get(&p).into_iter().flatten() {
+            let raw = std::fs::read(proc.join(child.to_string()).join("cmdline")).unwrap_or_default();
+            match tool_command(&raw) {
+                Some(cmd) => found.push((child, cmd)),
+                None => todo.push(child),
+            }
+        }
+    }
     found.sort_by_key(|(child, _)| *child);
     found.into_iter().map(|(_, c)| c).collect()
 }
@@ -170,6 +183,13 @@ mod tests {
         add(40, 20, "bash", wrapped("npm run dev"));
         add(50, 20, "uv", [b"uv".as_slice(), b"tool", b"uvx", b"mcp"].join(&0u8));
         add(60, 41, "cargo", [b"cargo".as_slice(), b"build"].join(&0u8));
+        // A subshell of a tool shell has its command line: not a second shell.
+        add(61, 40, "bash", wrapped("npm run dev"));
+        // A conversation sent to the background: claude daemon > bg-pty-host > bg-spare > shell.
+        add(70, 20, "claude", [b"claude".as_slice(), b"daemon", b"run"].join(&0u8));
+        add(71, 70, "claude", [b"claude".as_slice(), b"bg-pty-host"].join(&0u8));
+        add(72, 71, "claude", [b"claude".as_slice(), b"bg-spare"].join(&0u8));
+        add(80, 72, "bash", wrapped("python tools/release.py publish"));
         dir
     }
 
@@ -187,7 +207,7 @@ mod tests {
     #[test]
     fn lists_the_background_shells_of_one_claude() {
         let p = fake_proc("shells");
-        assert_eq!(background_shells_in(&p, 20), vec!["npm run dev", "cargo build --release"]);
+        assert_eq!(background_shells_in(&p, 20), vec!["npm run dev", "cargo build --release", "python tools/release.py publish"]);
         assert!(background_shells_in(&p, 999).is_empty());
         let _ = std::fs::remove_dir_all(p);
     }
