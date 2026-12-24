@@ -4,6 +4,7 @@
  * an unseen your-turn sends a slow ripple; seen states sit still.
  * Every rhythm is a multiple of one 1.2 s beat, so lights side by side keep time
  * with each other and with the island's glow instead of drifting in and out.
+ * Background work and an unseen your-turn sit still after ten minutes.
  * Nothing loops while the light is off screen (a closed popup, a hidden tooltip)
  * or while animations are turned off in Plasma.
  */
@@ -33,6 +34,9 @@ Item {
     /// One ripple: a beat while something needs you, two once it has waited a minute
     /// (or for a your-turn, which is less pressing).
     readonly property int period: needsYou && waited <= 60000 ? 1200 : 2400
+    /// Ten minutes on, a light that only says how things are (work in the background, a
+    /// result you haven't seen) holds still: it would keep the panel drawing all night.
+    readonly property bool settled: waited > 600000 && !needsYou
     /// Multiplies the core's opacity: what the breathing and the ping animate.
     property real pulse: 1
 
@@ -55,7 +59,7 @@ Item {
 
     ParallelAnimation {
         id: call
-        running: dot.calling && dot.live
+        running: dot.calling && dot.live && !dot.settled
         loops: Animation.Infinite
         NumberAnimation {
             target: ripple; property: "scale"; from: 1; to: 2.2
@@ -81,7 +85,7 @@ Item {
 
     SequentialAnimation {
         id: breathe
-        running: (dot.working || dot.background) && dot.live
+        running: (dot.working || (dot.background && !dot.settled)) && dot.live
         loops: Animation.Infinite
         NumberAnimation { target: dot; property: "pulse"; to: dot.background ? 0.6 : 0.45; duration: dot.background ? 2400 : 1200; easing.type: Easing.InOutSine }
         NumberAnimation { target: dot; property: "pulse"; to: 1; duration: dot.background ? 2400 : 1200; easing.type: Easing.InOutSine }

@@ -31,6 +31,30 @@ fn claude_ancestor_in(proc: &Path, mut pid: u32, sid: &str) -> Option<u32> {
     None
 }
 
+/// Whether `pid` runs under Claude Code's own background service (`claude daemon`, which
+/// hosts conversations sent to the background). There is one for all panes, started by
+/// whichever pane first needed it, so what it inherited (a deck session's id) says nothing
+/// about the conversations in it.
+pub fn in_claude_service(pid: u32) -> bool {
+    in_claude_service_in(Path::new("/proc"), pid)
+}
+
+fn in_claude_service_in(proc: &Path, mut pid: u32) -> bool {
+    for _ in 0..8 {
+        let Some(parent) = parent_of(proc, pid).filter(|p| *p > 1) else { return false };
+        let Ok(cmdline) = std::fs::read(proc.join(parent.to_string()).join("cmdline")) else { return false };
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        if args.iter().any(|a| *a == b"run-session") {
+            return false;
+        }
+        if args.iter().skip(1).take(2).any(|a| matches!(*a, b"bg-spare" | b"bg-pty-host")) || args.get(1..3) == Some(&[b"daemon", b"run"]) {
+            return true;
+        }
+        pid = parent;
+    }
+    false
+}
+
 fn parent_of(proc: &Path, pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).ok()?;
     // "pid (comm) state ppid …"; comm may hold spaces and parentheses.
@@ -201,6 +225,8 @@ mod tests {
         assert_eq!(claude_ancestor_in(&p, 32, "s-2"), None, "another session's claude");
         assert_eq!(claude_ancestor_in(&p, 10, "s-1"), None, "not under a deck session");
         assert_eq!(claude_ancestor_in(&p, 999, "s-1"), None);
+        assert!(in_claude_service_in(&p, 80), "under the bg-spare");
+        assert!(!in_claude_service_in(&p, 32) && !in_claude_service_in(&p, 60));
         let _ = std::fs::remove_dir_all(p);
     }
 

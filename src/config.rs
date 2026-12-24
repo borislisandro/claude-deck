@@ -30,6 +30,10 @@ pub struct Config {
     pub color_tabs: bool,
     /// Extra arguments for every `claude` started by the deck, e.g. ["--model", "opus"].
     pub claude_args: Vec<String>,
+    /// Every deck session can be followed and answered from your phone or claude.ai/code
+    /// (Claude Code's Remote Control, `--remote-control`). While connected, Anthropic
+    /// stores the conversation.
+    pub remote_control: bool,
     /// Folders whose subfolders show up in the project picker, beside the projects
     /// Claude has been used in. None by default.
     pub project_roots: Vec<String>,
@@ -143,6 +147,7 @@ impl Default for Config {
             sound_usage_reset: "/usr/share/sounds/freedesktop/stereo/service-login.oga".into(),
             color_tabs: true,
             claude_args: vec![],
+            remote_control: false,
             project_roots: vec![],
             keep_running: true,
             voice: Voice::default(),

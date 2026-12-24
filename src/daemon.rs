@@ -17,6 +17,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::config::Config;
 use crate::kwin::{self, Mode};
 use crate::locked::Locked;
+use crate::logline::short;
 use crate::proto::{Placement, Request};
 use crate::state::{Session, Status, Store, Transition};
 use crate::{git, kitty, notify, now_ms, paths, usage};
@@ -27,6 +28,9 @@ const HOOK_EVENTS: &[&str] = &[
     "Stop", "StopFailure", "PreCompact", "SubagentStart", "SubagentStop", "Elicitation",
     "ElicitationResult",
 ];
+/// Hooks of newer Claude Codes, with the first version that has them for certain. An older
+/// one greets every new session with a warning about a hook it doesn't know.
+const NEWER_HOOK_EVENTS: &[(&str, (u32, u32, u32))] = &[("Interrupt", (2, 1, 335)), ("PostCompact", (2, 1, 335))];
 
 struct Shared {
     store: Mutex<Store>,
@@ -37,11 +41,18 @@ struct Shared {
     /// A notification's Open action: the sid to jump to.
     open_tx: mpsc::UnboundedSender<String>,
     usage: Mutex<usage::Tracker>,
+    free_reset: Mutex<usage::FreeReset>,
     /// The deck's kitty, while the deck is open.
     kitty_pid: Mutex<Option<u32>>,
     /// The deck is closing (or closed, or the daemon exiting): what its panes do now is
     /// the deck going away, not news, and its workspace is no longer saved.
     closing: AtomicBool,
+    /// You said yes to closing the whole deck, in kitty: its end is no crash.
+    leaving: AtomicBool,
+    /// Restoring, one at a time, and what was just reopened (its conversation or folder, its
+    /// pane): it takes a session a moment to say what it is on.
+    restoring: tokio::sync::Mutex<()>,
+    reopened: Mutex<Vec<(String, u64, std::time::Instant)>>,
     /// Counts decks opening and closing, so work that waited across one (a workspace
     /// save) can tell that the deck it was for is gone.
     epoch: AtomicU64,
@@ -84,7 +95,12 @@ impl LiveConfig {
         let mtime = config_mtime();
         let mut c = self.0.locked();
         if c.1 != mtime {
-            *c = (Config::load(), mtime);
+            c.1 = mtime;
+            match Config::try_load() {
+                Ok(new) => c.0 = new,
+                // Half saved, or a typo: not a reason to forget every setting.
+                Err(e) => log!("{e}; keeping the settings from before"),
+            }
         }
         c.0.clone()
     }
@@ -107,13 +123,28 @@ pub struct SavedSession {
     /// tab's saved panes (0 for this one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Value>,
+    /// On a tab's first pane: the name you gave the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
+    /// What its Claude was started with besides the config's arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+/// What a saved file holds, or nothing. One that can't be read is put aside, not written over.
+fn read_saved<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let Ok(text) = std::fs::read_to_string(path) else { return T::default() };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        let mut bad = path.as_os_str().to_owned();
+        bad.push(".bad");
+        let kept = std::fs::rename(path, &bad).is_ok();
+        log!("{}: {e}{}", path.display(), if kept { "; kept as .bad" } else { "" });
+        T::default()
+    })
 }
 
 pub fn load_workspace() -> Vec<SavedSession> {
-    std::fs::read_to_string(paths::workspace_file())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    read_saved(&paths::workspace_file())
 }
 
 /// How many closed workspaces are kept.
@@ -129,23 +160,32 @@ pub struct ClosedWorkspace {
 
 /// The closed workspaces, newest first.
 pub fn load_history() -> Vec<ClosedWorkspace> {
-    std::fs::read_to_string(paths::workspace_history_file())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    read_saved(&paths::workspace_history_file())
 }
 
-/// A starting deck files the workspace the last one closed with into the history,
-/// before its first session overwrites it. Picking a project instead of restoring
-/// then loses nothing: the picker keeps offering the last few workspaces.
-fn archive_workspace() {
-    let saved = load_workspace();
+/// The same, as `restore` counts them: with no daemon to have filed it, the last deck's
+/// workspace is still on its own.
+pub fn closed_workspaces() -> Vec<ClosedWorkspace> {
+    if socket_owner(&paths::kitty_socket()).is_some() || crate::proto::daemon_running() {
+        return load_history();
+    }
+    push_history(load_history(), last_workspace())
+}
+
+fn last_workspace() -> ClosedWorkspace {
     let closed_at = std::fs::metadata(paths::workspace_file())
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
-    let history = push_history(load_history(), ClosedWorkspace { closed_at, sessions: saved });
+    ClosedWorkspace { closed_at, sessions: load_workspace() }
+}
+
+/// The workspace a deck closed with goes into the history, before the next deck's first
+/// session overwrites it. Picking a project instead of restoring
+/// then loses nothing: the picker keeps offering the last few workspaces.
+fn archive_workspace() {
+    let history = push_history(load_history(), last_workspace());
     if let Ok(body) = serde_json::to_string_pretty(&history) {
         let _ = write_atomic(&paths::workspace_history_file(), body.as_bytes());
     }
@@ -170,48 +210,54 @@ pub fn push_history(mut history: Vec<ClosedWorkspace>, ws: ClosedWorkspace) -> V
 }
 
 /// The `--settings` file every deck session runs with: `<exe> hook` on every event.
-/// `user_statusline`: the status line command the user already has, which keeps being
-/// shown (the deck's own only taps the usage numbers from it).
-pub fn hook_settings_json(exe: &Path, user_statusline: Option<&str>) -> Value {
+/// `user_statusline`: the status line the user already has, which keeps being shown, its
+/// other options too (the deck's own only taps the usage numbers from it). `claude`: its version, if known.
+pub fn hook_settings_json(exe: &Path, user_statusline: Option<&Value>, claude: Option<(u32, u32, u32)>) -> Value {
     let exe_q = sh_quote(&exe.display().to_string());
     let cmd = format!("{exe_q} hook");
     let mut hooks = serde_json::Map::new();
-    for ev in HOOK_EVENTS {
+    let newer = NEWER_HOOK_EVENTS.iter().filter(|(_, since)| claude.is_some_and(|v| v >= *since)).map(|(ev, _)| ev);
+    for ev in HOOK_EVENTS.iter().chain(newer) {
         hooks.insert((*ev).to_string(), json!([{ "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }] }]));
     }
     let mut statusline = format!("{exe_q} statusline");
+    let mut own = json!({ "type": "command" });
     if let Some(user) = user_statusline {
-        statusline.push_str(&format!(" --chain {}", sh_quote(user)));
+        statusline.push_str(&format!(" --chain {}", sh_quote(user["command"].as_str().unwrap_or(""))));
+        own = user.clone();
     }
-    json!({ "hooks": hooks, "statusLine": { "type": "command", "command": statusline } })
+    own["command"] = statusline.into();
+    json!({ "hooks": hooks, "statusLine": own })
 }
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// The status line command in the user's own Claude settings, if any.
-pub fn user_statusline() -> Option<String> {
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| paths::home().join(".claude"));
+/// The status line in the user's own Claude settings, if it is a command.
+pub fn user_statusline() -> Option<Value> {
+    let (dir, _) = paths::claude_files();
     let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).ok()?).ok()?;
     let sl = v.get("statusLine")?;
-    (sl.get("type").and_then(Value::as_str) == Some("command")).then(|| sl.get("command")?.as_str().map(String::from))?
+    (sl.get("type").and_then(Value::as_str) == Some("command")).then(|| sl.get("command")?.as_str().map(|_| sl.clone()))?
 }
 
 pub fn write_hook_settings() -> Result<PathBuf> {
     let path = paths::hook_settings();
-    write_atomic(&path, serde_json::to_string_pretty(&hook_settings_json(&paths::self_exe(), user_statusline().as_deref()))?.as_bytes())?;
+    let settings = hook_settings_json(&paths::self_exe(), user_statusline().as_ref(), crate::run_session::claude_version());
+    write_atomic(&path, serde_json::to_string_pretty(&settings)?.as_bytes())?;
     Ok(path)
 }
 
 /// Write through a temporary file and a rename, so a reader (or a crash) never
 /// sees half a file.
 pub fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    // Each write its own: two at once in one temporary file would mix.
+    static N: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), N.fetch_add(1, SeqCst)));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -236,7 +282,8 @@ pub fn acquire_lock(path: &Path) -> Result<Option<std::fs::File>> {
 
 pub fn ensure_runtime_dir() -> Result<()> {
     let dir = paths::runtime_dir();
-    std::fs::create_dir_all(&dir)?;
+    paths::check_owned()?;
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     std::fs::create_dir_all(paths::state_dir())?;
     Ok(())
@@ -255,6 +302,8 @@ pub struct FirstPane {
     pub sid: Option<String>,
     /// Start the deck minimized.
     pub minimized: bool,
+    /// The session is one brought from the cloud.
+    pub cloud: bool,
 }
 
 impl FirstPane {
@@ -264,13 +313,24 @@ impl FirstPane {
         let dir = self.cwd.clone().unwrap_or_else(paths::home);
         let cmd = if let Some(p) = &self.prompt {
             prompted_session(p, &self.args, self.sid.as_deref())
-        } else if self.cwd.as_deref().is_some_and(|c| c != paths::home()) {
-            vec![exe, "run-session".into()]
         } else {
-            vec![exe, "pick".into(), "--exec".into()]
+            let pick = !self.cwd.as_deref().is_some_and(|c| c != paths::home() || self.cloud);
+            session_or_picker(exe, pick, self.cloud)
         };
         (dir, cmd)
     }
+}
+
+/// The command of a pane that runs a session, or the picker first; for a new session or
+/// (`cloud`) one brought from the cloud.
+fn session_or_picker(exe: String, pick: bool, cloud: bool) -> Vec<String> {
+    let args: &[&str] = match (pick, cloud) {
+        (true, false) => &["pick", "--exec"],
+        (true, true) => &["pick", "--exec", "--cloud"],
+        (false, false) => &["run-session"],
+        (false, true) => &["run-session", "--teleport"],
+    };
+    std::iter::once(exe).chain(args.iter().map(|a| a.to_string())).collect()
 }
 
 /// The command of a pane that runs a session starting on `prompt`.
@@ -286,7 +346,8 @@ fn prompted_session(prompt: &str, args: &[String], sid: Option<&str>) -> Vec<Str
 
 /// The daemon. Unless `background`, it opens the deck at once, its first pane as
 /// `first_pane` says; in the background it waits to be asked (a click on the island,
-/// Meta+C, a voice prompt). `adopt_kitty`: take over a running deck (an upgrade).
+/// Meta+C, a voice prompt). `adopt_kitty`: take over a running deck (an upgrade). A deck left
+/// open by a daemon that died is found, and taken over, too.
 pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_pane: FirstPane) -> Result<()> {
     ensure_runtime_dir()?;
     // Held until the process exits.
@@ -314,15 +375,15 @@ pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_p
     let mut store = Store::default();
     store.rev = now_ms();
     let (rev_tx, _) = watch::channel(store.rev);
-    if adopt_kitty.is_some() {
-        // Taking over from the previous daemon: its sessions were handed over in a file.
-        if let Ok(text) = std::fs::read_to_string(handoff_file()) {
-            if let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&text) {
-                store.adopt(sessions);
-            }
-        }
-        let _ = std::fs::remove_file(handoff_file());
+    let adopted = if demo { None } else { adopt_kitty.or_else(|| socket_owner(&paths::kitty_socket())) };
+    if adopted.is_some() {
+        // Taking over from the previous daemon: it left its sessions in a file.
+        store.adopt(sessions_left());
+    } else if !demo {
+        // The last deck's workspace, should its daemon have ended before it could file it.
+        archive_workspace();
     }
+    let _ = std::fs::remove_file(handoff_file());
     let sh: Sh = Arc::new(Shared {
         store: Mutex::new(store),
         rev: rev_tx,
@@ -330,9 +391,13 @@ pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_p
         sync: Notify::new(),
         open_tx,
         usage: Mutex::new(if demo { usage::Tracker::default() } else { usage::Tracker::load() }),
+        free_reset: Mutex::new(if demo { usage::FreeReset::default() } else { usage::FreeReset::load() }),
         kitty_pid: Mutex::new(None),
         // No deck yet; the demo's make-believe one is open from the start.
         closing: (!demo).into(),
+        leaving: false.into(),
+        restoring: tokio::sync::Mutex::new(()),
+        reopened: Mutex::default(),
         epoch: 0.into(),
         stopping: false.into(),
         deck_lock: tokio::sync::Mutex::new(()),
@@ -348,8 +413,22 @@ pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_p
     if demo {
         supervise("demo", sh.clone(), demo_loop);
     } else {
-        if let Some(pid) = adopt_kitty {
+        if let Some(pid) = adopted {
             adopt_deck(&sh, pid).await;
+            if !background {
+                // Asked to open the deck: it was open all along. Do in it what was wanted.
+                let (sh, first) = (sh.clone(), first_pane);
+                tokio::spawn(async move {
+                    let cwd = first.cwd.map(|c| c.display().to_string());
+                    let req = match first.prompt {
+                        Some(prompt) => Request::Launch { cwd: cwd.unwrap_or_else(|| paths::home().display().to_string()), prompt, args: first.args, raise: !first.minimized, sid: first.sid },
+                        None => Request::Open { cwd },
+                    };
+                    if let Err(e) = handle(&sh, req).await {
+                        log!("open: {e:#}");
+                    }
+                });
+            }
         } else if !background {
             spawn_deck(&sh, first_pane)?;
         }
@@ -363,12 +442,29 @@ pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_p
         supervise("stt", sh.clone(), stt_loop);
     }
     supervise("reminder", sh.clone(), reminder_loop);
+    supervise("owed", sh.clone(), owed_loop);
     supervise("usage", sh.clone(), usage_loop);
 
     let sh_open = sh.clone();
     tokio::spawn(async move {
         while let Some(sid) = open_rx.recv().await {
-            let _ = activate(&sh_open, &sid, true).await;
+            let r = match sid.as_str() {
+                notify::RESTORE => restore(&sh_open, 0).await,
+                notify::FREE_RESET => {
+                    usage::open_free_reset_page();
+                    continue;
+                }
+                notify::FREE_RESET_USED => {
+                    if sh_open.free_reset.locked().finish(now_ms()) {
+                        usage_changed(&sh_open);
+                    }
+                    continue;
+                }
+                _ => activate(&sh_open, &sid, true).await,
+            };
+            if let Err(e) = r {
+                log!("from a notification: {e:#}");
+            }
         }
     });
 
@@ -378,27 +474,39 @@ pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_p
         let mut term = signal(SignalKind::terminate()).unwrap();
         let mut int = signal(SignalKind::interrupt()).unwrap();
         tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-        save_workspace(&sh_sig);
+        // At a logout Claude may have ended in every pane before this gets here: what was
+        // saved while they ran is the workspace then, not the nothing that is left.
+        if sh_sig.store.locked().sessions.iter().any(|s| s.status != Status::Exited) {
+            save_workspace(&sh_sig);
+        }
         shutdown();
     });
 
-    eprintln!("claude-deck daemon listening on {}", sock.display());
+    log!("claude-deck daemon listening on {}", sock.display());
     if !demo {
         // A kitty the deck wasn't tested with: say so where you'd look when something's off.
         tokio::task::spawn_blocking(|| {
             if let Some((warn, msg)) = crate::kitty_version_warning() {
-                eprintln!("kitty: {msg}{}", if warn { "" } else { " (the deck won't work)" });
+                log!("kitty: {msg}{}", if warn { "" } else { " (the deck won't work)" });
             }
         });
     }
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                // Too many clients at once: that passes, and is no reason to leave the deck alone.
+                log!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         let sh = sh.clone();
         tokio::spawn(async move {
             if let Err(e) = serve(sh, stream).await {
                 // Fire-and-forget clients (the kitty watcher) hang up without reading.
                 if !is_hangup(&e) {
-                    eprintln!("client: {e:#}");
+                    log!("client: {e:#}");
                 }
             }
         });
@@ -408,27 +516,40 @@ pub async fn run(demo: bool, adopt_kitty: Option<u32>, background: bool, first_p
 /// Keep the running deck an upgrade took over: pick up the new kitty config live,
 /// follow its process, and give back what its sessions were owed.
 async fn adopt_deck(sh: &Sh, pid: u32) {
+    log!("taking over the open deck (kitty {pid})");
     *sh.kitty_pid.locked() = Some(pid);
     sh.closing.store(false, SeqCst);
+    sh.leaving.store(false, SeqCst);
+    // Panes closed while no daemon was looking.
+    if let Ok(ls) = kitty::rc(&["ls"]).await {
+        let there = windows_in_ls(&ls);
+        let mut st = sh.store.locked();
+        let gone: Vec<u64> = st.sessions.iter().filter_map(|s| s.kitty_window).filter(|w| !there.is_empty() && !there.contains(w)).collect();
+        for w in gone {
+            st.window_closed(w);
+        }
+    }
     let epoch = sh.epoch.fetch_add(1, SeqCst) + 1;
     let conf = paths::kitty_config_dir().join("kitty.conf").display().to_string();
     if let Err(e) = kitty::rc(&["load-config", &conf]).await {
-        eprintln!("load-config: {e:#}");
+        log!("load-config: {e:#}");
     }
     let sh2 = sh.clone();
     tokio::spawn(async move {
         while Path::new(&format!("/proc/{pid}")).exists() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        eprintln!("adopted kitty {pid} exited");
-        deck_gone(&sh2, epoch);
+        log!("adopted kitty {pid} exited");
+        deck_gone(&sh2, epoch, None);
     });
     changed(sh, vec![]);
     // What waited on you at the upgrade gets its notification back, now with a daemon behind it.
     if sh.cfg().notify {
-        let st = sh.store.locked();
-        for s in st.sessions.iter().filter(|s| !s.seen && s.status.wants_attention()) {
-            notify::session(s, &notify::label(s, &st.sessions), false, sh.open_tx.clone());
+        let mut st = sh.store.locked();
+        let (all, now) = (st.sessions.clone(), now_ms());
+        for s in st.sessions.iter_mut().filter(|s| !s.seen && !s.owed && s.status.wants_attention()) {
+            notify::session(s, &notify::label(s, &all), false, sh.open_tx.clone());
+            s.notified.get_or_insert(now);
         }
     }
     let sids: Vec<String> = sh.store.locked().sessions.iter().map(|s| s.sid.clone()).collect();
@@ -442,19 +563,21 @@ async fn adopt_deck(sh: &Sh, pid: u32) {
 fn spawn_deck(sh: &Sh, first: FirstPane) -> Result<()> {
     // Fresh hooks (the binary may have moved, your status line changed) for its sessions.
     if let Err(e) = write_hook_settings() {
-        eprintln!("hook settings: {e:#}");
+        log!("hook settings: {e:#}");
     }
     archive_workspace();
     let (dir, cmd) = first.command();
     let mut child = kitty::spawn(&dir, &cmd, first.minimized)?;
     *sh.kitty_pid.locked() = child.id();
     sh.closing.store(false, SeqCst);
+    sh.leaving.store(false, SeqCst);
+    notify::dismiss(notify::RESTORE);
     let epoch = sh.epoch.fetch_add(1, SeqCst) + 1;
     let sh2 = sh.clone();
     tokio::spawn(async move {
         let status = child.wait().await;
-        eprintln!("kitty exited: {status:?}");
-        deck_gone(&sh2, epoch);
+        log!("kitty exited: {status:?}");
+        deck_gone(&sh2, epoch, status.ok());
     });
     // The island wakes up (the picker is open, no sessions yet).
     sh.store.locked().rev += 1;
@@ -482,17 +605,31 @@ async fn ensure_deck(sh: &Sh, first: FirstPane) -> Result<bool> {
     if sh.stopping.load(SeqCst) {
         anyhow::bail!("claude-deck is stopping");
     }
+    if let Some(pid) = socket_owner(&paths::kitty_socket()) {
+        // A deck this daemon doesn't know of: never a second one over it.
+        adopt_deck(sh, pid).await;
+        return Ok(false);
+    }
     spawn_deck(sh, first)?;
     Ok(true)
 }
 
 /// The deck's kitty is gone. A daemon that keeps running forgets the deck's sessions
-/// (the next deck files them into the workspace history) and waits, ready.
-fn deck_gone(sh: &Sh, epoch: u64) {
+/// (their workspace goes into the history) and waits, ready. `status`: how kitty ended, if
+/// it was this daemon's to know.
+fn deck_gone(sh: &Sh, epoch: u64, status: Option<std::process::ExitStatus>) {
     if sh.epoch.load(SeqCst) != epoch {
         return;
     }
-    sh.closing.store(true, SeqCst);
+    let meant = sh.closing.swap(true, SeqCst) || sh.leaving.load(SeqCst) || status.is_some_and(|s| s.success());
+    let lost = sh.store.locked().sessions.iter().filter(|s| s.status != Status::Exited).count();
+    archive_workspace();
+    if !meant && lost > 0 {
+        log!("the deck closed unexpectedly, with {lost} sessions open");
+        if sh.cfg().notify {
+            notify::deck_crashed(lost, sh.open_tx.clone());
+        }
+    }
     if sh.stopping.load(SeqCst) || !sh.cfg().keep_running {
         shutdown();
     }
@@ -507,7 +644,7 @@ fn deck_gone(sh: &Sh, epoch: u64) {
         notify::dismiss(sid);
     }
     changed(sh, vec![]);
-    eprintln!("the deck closed; waiting in the background");
+    log!("the deck closed; waiting in the background");
 }
 
 /// Save the workspace and close the deck's kitty (its exit does the rest).
@@ -531,7 +668,7 @@ fn warm_stt(sh: &Sh) {
     let sh = sh.clone();
     tokio::spawn(async move {
         if let Err(e) = sh.stt.warm(&crate::voice::SttKey::of(&v)).await {
-            eprintln!("voice: {e:#}");
+            log!("voice: {e:#}");
         }
     });
 }
@@ -603,7 +740,7 @@ where
             match tokio::spawn(make(sh.clone())).await {
                 Ok(()) => return,
                 Err(e) if e.is_panic() => {
-                    eprintln!("the {name} loop panicked; restarting it");
+                    log!("the {name} loop panicked; restarting it");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 Err(_) => return,
@@ -613,10 +750,48 @@ where
 }
 
 fn shutdown() -> ! {
-    for p in [paths::daemon_socket(), paths::kitty_socket(), paths::runtime_dir().join("state.json")] {
+    // A deck that is still open keeps its socket: the next daemon finds it by that.
+    let open = socket_owner(&paths::kitty_socket()).is_some();
+    if !open {
+        let _ = std::fs::remove_file(paths::kitty_socket());
+        let _ = std::fs::remove_file(paths::sessions_file());
+    }
+    for p in [paths::daemon_socket(), paths::runtime_dir().join("state.json")] {
         let _ = std::fs::remove_file(p);
     }
     std::process::exit(0);
+}
+
+/// The sessions, as the last daemon left them.
+#[derive(Serialize, Deserialize, Default)]
+struct Left {
+    /// The daemon that wrote them.
+    daemon: u32,
+    sessions: Vec<Session>,
+}
+
+/// Whether the running daemon `pid` keeps its sessions in `sessions_file` (older ones don't).
+pub fn keeps_sessions(pid: u32) -> bool {
+    std::fs::read_to_string(paths::sessions_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v["daemon"].as_u64() == Some(u64::from(pid)))
+}
+
+/// The sessions of the deck being taken over: handed over by `upgrade` from an older daemon, or
+/// as the last daemon kept them.
+fn sessions_left() -> Vec<Session> {
+    if let Ok(text) = std::fs::read_to_string(handoff_file()) {
+        match serde_json::from_str(&text) {
+            Ok(sessions) => return sessions,
+            Err(e) => log!("handoff: {e}"),
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(paths::sessions_file()) else { return vec![] };
+    serde_json::from_str::<Left>(&text).map(|l| l.sessions).unwrap_or_else(|e| {
+        log!("{}: {e}", paths::sessions_file().display());
+        vec![]
+    })
 }
 
 fn is_hangup(e: &anyhow::Error) -> bool {
@@ -660,6 +835,8 @@ fn state_json(sh: &Sh) -> Value {
         "summary": st.summary(),
         "counts": { "working": c[0], "needs_you": c[1], "your_turn": c[2], "exited": c[3], "background": c[4] },
         "usage": sh.usage.locked().json(),
+        // When the limit reset you have to use runs out (Unix ms), if you have one.
+        "free_reset": sh.free_reset.locked().on_offer(now_ms()),
         "unseen": st.sessions.iter().filter(|s| !s.seen).count(),
         "focused_sid": focused,
         "sessions": st.sessions,
@@ -741,7 +918,11 @@ fn save_rail(width: u16, compact: bool) {
 
 /// The compact per-window state the kitty tab bar reads.
 fn write_state_file(sh: &Sh) {
+    // One at a time, from the look at the store to the file: the last one written is the latest.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.locked();
     let st = sh.store.locked();
+    let left = (!sh.demo).then(|| json!({ "daemon": std::process::id(), "sessions": st.sessions }).to_string());
     let windows: serde_json::Map<String, Value> = st
         .sessions
         .iter()
@@ -774,7 +955,13 @@ fn write_state_file(sh: &Sh) {
         "rail": { "enabled": rail.enabled && !sh.demo, "width": width },
     })
     .to_string();
-    let _ = write_atomic(&paths::runtime_dir().join("state.json"), body.as_bytes());
+    let mut r = write_atomic(&paths::runtime_dir().join("state.json"), body.as_bytes());
+    if let Some(left) = left {
+        r = r.and(write_atomic(&paths::sessions_file(), left.as_bytes()));
+    }
+    if let Err(e) = r {
+        log!("state.json: {e}");
+    }
 }
 
 /// Publish a change: wake watchers, refresh kitty, announce transitions.
@@ -787,7 +974,12 @@ fn changed(sh: &Sh, transitions: Vec<Transition>) {
         let st = sh.store.locked();
         (st.rev, !st.sessions.iter().any(|s| !s.seen && s.status.wants_attention()))
     };
-    sh.rev.send_replace(rev);
+    // Never back: two of these at once may arrive here in either order.
+    sh.rev.send_if_modified(|r| {
+        let newer = rev > *r;
+        *r = rev.max(*r);
+        newer
+    });
     write_state_file(sh);
     sh.sync.notify_one();
     if nothing_waiting {
@@ -795,6 +987,7 @@ fn changed(sh: &Sh, transitions: Vec<Transition>) {
     }
     let cfg = if transitions.is_empty() { None } else { Some(sh.cfg()) };
     for t in transitions {
+        log!("state {} {} -> {} seen={}", short(&t.sid), t.from.label(), t.to.label(), t.seen);
         let cfg = cfg.as_ref().expect("loaded for transitions");
         let (session, all, in_deck, looking) = {
             let st = sh.store.locked();
@@ -809,25 +1002,38 @@ fn changed(sh: &Sh, transitions: Vec<Transition>) {
                 // would be wrong by now. In the deck its tab says so: no new one.
                 notify::dismiss(&t.sid);
             }
-            let note = cfg.notify && !in_deck;
+            let cfg_notify = cfg.notify;
             let sound = cfg.sounds.then(|| if t.to == Status::NeedsYou { cfg.sound_needs_you.clone() } else { cfg.sound_your_turn.clone() });
-            if !note && sound.is_none() {
+            if !cfg_notify && sound.is_none() {
                 continue;
             }
             let (sh, label, to) = (sh.clone(), notify::label(&s, &all), t.to);
             tokio::spawn(async move {
-                // Nothing for a session you have on screen: you can see it already.
-                if on_screen(&sh, s.kitty_window).await {
-                    return;
+                // Nothing for a session you have on screen: you can see it already. Unless the
+                // screen is locked: then nobody sees anything.
+                let mut shown = on_screen(&sh, s.kitty_window).await;
+                let mut in_deck = in_deck;
+                if (shown || in_deck) && kwin::screen_locked().await {
+                    (shown, in_deck) = (false, false);
                 }
-                // Looking took a moment: you may have gone to it meanwhile.
-                if !sh.store.locked().get(&s.sid).is_some_and(|now| now.status == to && !now.seen) {
-                    return;
+                let note = cfg_notify && !in_deck && !shown;
+                {
+                    // Looking took a moment: you may have gone to it meanwhile.
+                    let mut st = sh.store.locked();
+                    let Some(now) = st.get_mut(&s.sid).filter(|now| now.status == to && !now.seen) else { return };
+                    if note {
+                        now.notified = Some(now_ms());
+                    } else {
+                        // Told later, should you leave without having looked.
+                        now.owed = cfg_notify;
+                    }
                 }
+                let why = if !cfg_notify { "notifications are off" } else if shown { "on screen" } else if in_deck { "you are in the deck" } else { "sent" };
+                log!("notify {} {}: {why}", short(&s.sid), to.label());
                 if note {
                     notify::session(&s, &label, false, sh.open_tx.clone());
                 }
-                if let Some(sound) = sound {
+                if let Some(sound) = sound.filter(|_| !shown) {
                     notify::sound(&sound);
                 }
             });
@@ -893,6 +1099,20 @@ fn window_of(sh: &Sh, sid: &str) -> Option<u64> {
     sh.store.locked().get(sid).and_then(|s| s.kitty_window)
 }
 
+/// Which session a hook belongs to that came from Claude's background service. All panes share
+/// that service, so the session id in its environment is that of the pane that started it.
+/// The conversation tells: it is the one the session was last on. Failing that (it has just
+/// been moved there, under a new id) it can only be the starter's own, if that pane's Claude
+/// is still there (`attached`) and in the same folder.
+pub fn home_of_moved(st: &Store, sid: &str, payload: &Value, attached: bool) -> Option<String> {
+    let text = |k: &str| payload.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let same = st.sessions.iter().find(|s| s.claude_session_id.is_some() && s.claude_session_id.as_deref() == text("session_id"));
+    if let Some(s) = same.filter(|s| attached || s.status != Status::Exited) {
+        return Some(s.sid.clone());
+    }
+    st.get(sid).filter(|s| attached && text("cwd") == Some(s.cwd.as_str())).map(|s| s.sid.clone())
+}
+
 async fn activate(sh: &Sh, sid: &str, raise: bool) -> Result<Value> {
     let win = window_of(sh, sid).context("no such session")?;
     {
@@ -902,7 +1122,8 @@ async fn activate(sh: &Sh, sid: &str, raise: bool) -> Result<Value> {
     let _ = kwin::highlight(&[]).await;
     kitty::kitten(&["focus", &win.to_string()]).await?;
     if raise {
-        kwin::window(Mode::Activate).await?;
+        let ls = kitty::rc(&["ls"]).await.unwrap_or_default();
+        kwin::window(Mode::Activate, window_title_in_ls(&ls, win).as_deref()).await?;
     }
     // Jumping to a session is looking at it.
     let did = sh.store.locked().ack_sid(sid);
@@ -914,7 +1135,7 @@ async fn activate(sh: &Sh, sid: &str, raise: bool) -> Result<Value> {
 
 /// `near_last`: the new pane goes beside the session you were last in (the focused
 /// pane may be the rail), and starts in its folder unless `cwd` says otherwise.
-async fn new_session(sh: &Sh, cwd: Option<String>, placement: Placement, pick: bool, near_last: bool) -> Result<Value> {
+async fn new_session(sh: &Sh, cwd: Option<String>, placement: Placement, pick: bool, near_last: bool, cloud: bool) -> Result<Value> {
     let exe = paths::self_exe().display().to_string();
     let (near, near_cwd) = {
         let st = sh.store.locked();
@@ -922,7 +1143,7 @@ async fn new_session(sh: &Sh, cwd: Option<String>, placement: Placement, pick: b
         (near, near.and_then(|w| st.by_window(w)).map(|s| s.cwd.clone()))
     };
     let cwd = cwd.or(near_cwd.filter(|_| near_last)).unwrap_or_else(|| paths::home().display().to_string());
-    let cmd: Vec<String> = if pick { vec![exe, "pick".into(), "--exec".into()] } else { vec![exe, "run-session".into()] };
+    let cmd = session_or_picker(exe, pick, cloud);
     let win = kitty::launch(placement, &cwd, &cmd, near, false).await?;
     Ok(json!({ "ok": true, "kitty_window": win }))
 }
@@ -930,10 +1151,21 @@ async fn new_session(sh: &Sh, cwd: Option<String>, placement: Placement, pick: b
 async fn handle(sh: &Sh, req: Request) -> Result<Value> {
     let now = now_ms();
     match req {
-        Request::Hook { sid, kitty_window, payload, claude_pid } => {
+        Request::Hook { sid, kitty_window, payload, claude_pid, moved } => {
             let event = payload.get("hook_event_name").and_then(Value::as_str).unwrap_or("").to_string();
-            // Whether the turn that ends leaves work running decides between red and purple.
-            let shells = (event == "Stop")
+            let (sid, kitty_window) = if moved {
+                let home = home_of_moved(&sh.store.locked(), &sid, &payload, claude_pid.is_some());
+                match home {
+                    Some(sid) => (sid, None),
+                    // A conversation no pane shows any more.
+                    None => return Ok(json!({ "ok": true })),
+                }
+            } else {
+                (sid, kitty_window)
+            };
+            // Whether the turn that ends leaves work running decides between red and purple; and
+            // a command you are asked about is told by it from one that runs already.
+            let shells = (event == "Stop" || (event == "PermissionRequest" && payload["tool_name"] == "Bash"))
                 .then(|| claude_pid.or_else(|| sh.store.locked().get(&sid).and_then(|s| s.claude_pid)))
                 .flatten()
                 .map(crate::procs::background_shells);
@@ -948,6 +1180,12 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 }
                 t
             };
+            if event == "Stop" {
+                let st = sh.store.locked();
+                if let Some(s) = st.get(&sid) {
+                    log!("stop {}: {} shells, {} agents, {} other tasks running{}", short(&sid), s.bg_shells.len(), s.bg_agents.len(), s.bg_tasks.len(), if s.bg_known { "" } else { " (a guess: this Claude doesn't say)" });
+                }
+            }
             if matches!(event.as_str(), "SessionStart" | "Stop" | "UserPromptSubmit") {
                 refresh_branch(sh, &sid);
             }
@@ -958,26 +1196,47 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             changed(sh, t.into_iter().collect());
             Ok(json!({ "ok": true }))
         }
-        Request::Usage { limits } => {
-            let moved = {
+        Request::Usage { limits, sid } => {
+            let (moved, refilled) = {
                 let mut t = sh.usage.locked();
-                let moved = usage::parse(&limits).into_iter().fold(false, |m, (k, w)| t.observe(k, w, now) | m);
+                let week = t.get(usage::Kind::SevenDay);
+                let moved = usage::parse(&limits).into_iter().fold(false, |m, (k, w)| t.observe(k, w, sid.as_deref(), now) | m);
                 if moved && !sh.demo {
                     t.save();
                 }
-                moved
+                (moved, usage::refilled(week, t.get(usage::Kind::SevenDay)))
             };
+            if refilled && !sh.demo {
+                sh.free_reset.locked().finish(now);
+            }
             if moved {
                 usage_changed(sh);
             }
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "usage": sh.usage.locked().json() }))
         }
-        Request::Register { sid, kitty_window, cwd } => {
-            sh.store.locked().register(&sid, kitty_window, &cwd, now);
+        Request::Register { sid, kitty_window, cwd, interrupt_hook, resume, fresh, args } => {
+            {
+                let mut st = sh.store.locked();
+                st.register(&sid, kitty_window, &cwd, now);
+                st.set_conversation(&sid, resume, fresh);
+                if let Some(s) = st.get_mut(&sid) {
+                    s.interrupt_hook = interrupt_hook;
+                    s.args = args;
+                }
+            }
             refresh_branch(sh, &sid);
             changed(sh, vec![]);
             spawn_tab_refresh(sh);
             Ok(json!({ "ok": true, "settings": paths::hook_settings() }))
+        }
+        Request::Leaving { whole } => {
+            // The panes are about to go: this is the workspace to bring back.
+            save_workspace(sh);
+            archive_workspace();
+            if whole {
+                sh.leaving.store(true, SeqCst);
+            }
+            Ok(json!({ "ok": true }))
         }
         Request::Exited { sid, code } => {
             let t = sh.store.locked().exited(&sid, code, now);
@@ -1005,8 +1264,10 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         Request::Closed { kitty_window } => {
+            sh.reopened.locked().retain(|(_, w, _)| *w != kitty_window);
             let removed = sh.store.locked().window_closed(kitty_window);
             if let Some(s) = removed {
+                sh.usage.locked().forget_session(&s.sid);
                 notify::dismiss(&s.sid);
                 changed(sh, vec![]);
             }
@@ -1057,28 +1318,28 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 match existing {
                     Some(sid) => return activate(sh, &sid, true).await,
                     None => {
-                        new_session(sh, Some(cwd), Placement::Tab, false, false).await?;
+                        new_session(sh, Some(cwd), Placement::Tab, false, false, false).await?;
                     }
                 }
             }
-            kwin::window(Mode::Activate).await?;
+            kwin::window(Mode::Activate, None).await?;
             Ok(json!({ "ok": true }))
         }
         Request::Toggle => {
             if ensure_deck(sh, FirstPane::default()).await? {
                 return Ok(json!({ "ok": true }));
             }
-            kwin::window(Mode::Toggle).await?;
+            kwin::window(Mode::Toggle, None).await?;
             Ok(json!({ "ok": true }))
         }
-        Request::New { cwd, placement, pick, near_last } => {
+        Request::New { cwd, placement, pick, near_last, cloud } => {
             // No deck: it opens with this session (or the picker) as its first pane.
-            let first = FirstPane { cwd: if pick { None } else { cwd.clone().map(PathBuf::from) }, ..FirstPane::default() };
+            let first = FirstPane { cwd: if pick { None } else { cwd.clone().map(PathBuf::from) }, cloud, ..FirstPane::default() };
             if ensure_deck(sh, first).await? {
                 return Ok(json!({ "ok": true }));
             }
-            let r = new_session(sh, cwd, placement, pick, near_last).await?;
-            kwin::window(Mode::Activate).await?;
+            let r = new_session(sh, cwd, placement, pick, near_last, cloud).await?;
+            kwin::window(Mode::Activate, None).await?;
             Ok(r)
         }
         Request::RailFocus => {
@@ -1102,7 +1363,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             let sid = sh.store.locked().sessions.iter().find(|s| s.index == index).map(|s| s.sid.clone());
             match sid {
                 Some(sid) => activate(sh, &sid, false).await,
-                None => Ok(json!({ "ok": false })),
+                None => Ok(json!({ "ok": false, "reason": format!("no session {index}") })),
             }
         }
         Request::Peek { sid, uuid } => {
@@ -1114,7 +1375,9 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 return Err(e);
             }
             if let Some(u) = uuid {
-                let _ = kwin::highlight(&[u]).await;
+                // Every window of the deck: which of them holds the session, only kitty knows.
+                let all: Vec<String> = u.split(',').map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect();
+                let _ = kwin::highlight(&all).await;
             }
             Ok(json!({ "ok": true }))
         }
@@ -1138,7 +1401,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 Some(sid) => activate(sh, &sid, raise).await,
                 None => {
                     if raise && !ensure_deck(sh, FirstPane::default()).await? {
-                        kwin::window(Mode::Activate).await?;
+                        kwin::window(Mode::Activate, None).await?;
                     }
                     Ok(json!({ "ok": false, "reason": "nothing is waiting" }))
                 }
@@ -1153,19 +1416,8 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         Request::UntileTab { tab } => {
-            // Every pane but the first into a tab of its own, through public remote
-            // control; the kitten when the watcher hasn't said what the tab holds.
-            let panes = sh.store.locked().tabs.iter().find(|t| t.id == tab).map(|t| t.windows.clone());
-            match panes {
-                Some(panes) => {
-                    for w in panes.iter().skip(1) {
-                        kitty::rc(&["detach-window", &format!("--match=id:{w}"), "--target-tab=new"]).await?;
-                    }
-                }
-                None => {
-                    kitty::kitten(&["untile-tab", &tab.to_string()]).await?;
-                }
-            }
+            // Every pane but the first into a tab of its own.
+            kitty::kitten(&["untile-tab", &tab.to_string()]).await?;
             spawn_tab_refresh(sh);
             Ok(json!({ "ok": true }))
         }
@@ -1240,6 +1492,31 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             spawn_tab_refresh(sh);
             Ok(json!({ "ok": true }))
         }
+        Request::RenameWorkspace { tab, name } => {
+            let name = crate::proto::workspace_name(&name);
+            // As JSON: a name may begin with a dash, or hold a backslash.
+            let out = kitty::kitten(&["rename", "tab", &tab.to_string(), &json!(name).to_string()]).await?;
+            if out.trim() != "ok" {
+                anyhow::bail!("no such workspace");
+            }
+            {
+                // Now, not at the watcher's next order.
+                let mut st = sh.store.locked();
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.name = name;
+                    st.rev += 1;
+                }
+            }
+            changed(sh, vec![]);
+            save_workspace(sh);
+            Ok(json!({ "ok": true }))
+        }
+        Request::HideFreeReset => {
+            if sh.free_reset.locked().finish(now) {
+                usage_changed(sh);
+            }
+            Ok(json!({ "ok": true }))
+        }
         Request::GotoWorkspace { n } => {
             let win = {
                 let st = sh.store.locked();
@@ -1300,14 +1577,13 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
         }
         Request::CloseWindow { kitty_window } => {
             // The close key (F7, Ctrl+Shift+W): always ask, Enter confirms.
-            let (busy, name) = {
+            let (mode, name) = {
                 let st = sh.store.locked();
                 match st.by_window(kitty_window) {
-                    Some(s) => (matches!(s.status, Status::Working | Status::Background), format!("#{} {}", s.index, s.project)),
-                    None => (false, String::new()),
+                    Some(s) => (["ask", "ask-working", "ask-waiting"][at_stake(s.status) as usize], format!("#{} {}", s.index, s.project)),
+                    None => ("ask", String::new()),
                 }
             };
-            let mode = if busy { "ask-working" } else { "ask" };
             kitty::kitten(&["close", &kitty_window.to_string(), mode, &name]).await?;
             Ok(json!({ "ok": true }))
         }
@@ -1328,12 +1604,16 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             Ok(json!({ "ok": true, "text": text }))
         }
         Request::Send { sid, text } => {
-            let (win, status) = {
+            let (win, status, heard) = {
                 let st = sh.store.locked();
                 let s = st.get(&sid).context("no such session")?;
-                (s.kitty_window.context("the session has no pane")?, s.status)
+                (s.kitty_window.context("the session has no pane")?, s.status, s.last_event > 0)
             };
             check_sendable(status, &text)?;
+            if !heard {
+                // It may be at its "do you trust this folder?", where Enter says yes.
+                anyhow::bail!("Claude is still starting there; try again in a moment");
+            }
             kitty::type_prompt(win, text.trim()).await?;
             // Answering a session is looking at it.
             if sh.store.locked().ack_sid(&sid) {
@@ -1372,6 +1652,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
                 args: args.clone(),
                 sid: sid.clone(),
                 minimized: !raise,
+                cloud: false,
             };
             if ensure_deck(sh, first).await? {
                 return Ok(json!({ "ok": true }));
@@ -1379,7 +1660,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             let cmd = prompted_session(&prompt, &args, sid.as_deref());
             let win = kitty::launch(Placement::Tab, &cwd, &cmd, None, !raise).await?;
             if raise {
-                kwin::window(Mode::Activate).await?;
+                kwin::window(Mode::Activate, None).await?;
             }
             Ok(json!({ "ok": true, "kitty_window": win }))
         }
@@ -1389,7 +1670,7 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
             }
             // kitty's quit, which the watcher turns into the deck's own dialog (or, should
             // that hook be missing, kitty's prompt): the window comes up to show it.
-            kwin::window(Mode::Activate).await?;
+            kwin::window(Mode::Activate, None).await?;
             kitty::rc(&["action", "quit"]).await?;
             Ok(json!({ "ok": true }))
         }
@@ -1434,30 +1715,43 @@ async fn handle(sh: &Sh, req: Request) -> Result<Value> {
 }
 
 /// Move a pane out into a tab of its own (nothing if it's alone in its tab already),
-/// through kitty's public remote control; the kitten only if that fails.
+/// in the same window of the deck: the kitten sees to that. kitty's public remote control,
+/// which may put it in another one, only if the kitten can't.
 async fn to_own_tab(sh: &Sh, win: u64) -> Result<()> {
     let alone = sh.store.locked().tab_of(win).is_some_and(|(_, t)| t.windows.len() < 2);
     if alone {
         return Ok(());
     }
-    let r = kitty::rc(&["detach-window", &format!("--match=id:{win}"), "--target-tab=new"]).await;
-    if let Err(e) = r {
-        eprintln!("detach-window: {e:#}; asking the kitten");
-        kitty::kitten(&["place", &win.to_string(), "tab"]).await?;
+    if let Err(e) = kitty::kitten(&["place", &win.to_string(), "tab"]).await {
+        log!("the kitten could not move a pane: {e:#}; asking kitty");
+        kitty::rc(&["detach-window", &format!("--match=id:{win}"), "--target-tab=new"]).await?;
     }
     Ok(())
 }
 
+/// What closing a session's pane would cost: nothing (0), work going on, in the background too
+/// (1), or a turn that is waiting for your answer (2).
+fn at_stake(status: Status) -> u8 {
+    match status {
+        Status::Working | Status::Background => 1,
+        Status::NeedsYou => 2,
+        _ => 0,
+    }
+}
+
 async fn close_window(win: u64, status: Status) -> Result<Value> {
-    // Closing the pane also stops what Claude left running in the background.
-    let st = if matches!(status, Status::Working | Status::Background) { "working" } else { "idle" };
-    kitty::kitten(&["close", &win.to_string(), st]).await?;
+    kitty::kitten(&["close", &win.to_string(), ["idle", "working", "waiting"][at_stake(status) as usize]]).await?;
     Ok(json!({ "ok": true }))
 }
 
 /// Reopen a closed workspace (`index` 0: the one the last deck closed with): each
 /// saved tab again, its panes split as they were, each resuming its Claude conversation.
 async fn restore(sh: &Sh, index: usize) -> Result<Value> {
+    let _one_at_a_time = sh.restoring.lock().await;
+    // Which one, before a deck opening files another in front of it.
+    let Some(saved) = load_history().into_iter().nth(index).map(|w| w.sessions) else {
+        return Ok(json!({ "ok": false, "reason": "no saved workspace" }));
+    };
     // With the deck closed it opens on the picker, which the restored tabs then replace.
     let picker = if ensure_deck(sh, FirstPane::default()).await? {
         wait_for_kitty().await?;
@@ -1465,7 +1759,7 @@ async fn restore(sh: &Sh, index: usize) -> Result<Value> {
     } else {
         None
     };
-    let r = restore_into_deck(sh, index).await;
+    let r = restore_into_deck(sh, &saved).await;
     if let (Some(win), Ok(v)) = (picker, &r) {
         if v["opened"].as_u64().unwrap_or(0) > 0 {
             let _ = kitty::rc(&["close-window", &format!("--match=id:{win}")]).await;
@@ -1474,48 +1768,88 @@ async fn restore(sh: &Sh, index: usize) -> Result<Value> {
     r
 }
 
-async fn restore_into_deck(sh: &Sh, index: usize) -> Result<Value> {
-    let Some(saved) = load_history().into_iter().nth(index).map(|w| w.sessions) else {
-        return Ok(json!({ "ok": false, "reason": "no saved workspace" }));
+/// What tells a saved session apart: its conversation, or, never prompted, just its folder.
+fn saved_key(s: &SavedSession) -> String {
+    s.claude_session_id.clone().unwrap_or_else(|| s.cwd.clone())
+}
+
+async fn restore_into_deck(sh: &Sh, all: &[SavedSession]) -> Result<Value> {
+    // Not what is open, nor what was reopened a moment ago and hasn't said so yet.
+    let closed: HashSet<String> = {
+        let mut reopened = sh.reopened.locked();
+        reopened.retain(|(_, _, at)| at.elapsed() < Duration::from_secs(60));
+        let open = &sh.store.locked().sessions;
+        still_closed(all, open).iter().map(saved_key).filter(|k| !reopened.iter().any(|(r, _, _)| r == k)).collect()
     };
-    let saved = {
-        let st = sh.store.locked();
-        still_closed(&saved, &st.sessions)
-    };
-    if saved.is_empty() {
+    if closed.is_empty() {
         return Ok(json!({ "ok": false, "reason": "the saved workspace is already open" }));
     }
+    // kitty opens a pane whose folder is gone in another one: Claude would find no conversation
+    // there, and the saved folder would be forgotten.
+    let gone: Vec<&SavedSession> = all.iter().filter(|s| closed.contains(&saved_key(s)) && !Path::new(&s.cwd).is_dir()).collect();
+    let (mut opened, mut failed) = (0, vec![]);
     let exe = paths::self_exe().display().to_string();
-    let mut opened = 0;
-    for tab in saved_tabs(&saved) {
+    for tab in saved_tabs(all) {
         // Every pane of the tab first (side by side), then the tab is split as saved.
         let mut wins: Vec<Option<u64>> = Vec::with_capacity(tab.len());
         let mut last_win: Option<u64> = None;
         for s in &tab {
+            if !closed.contains(&saved_key(s)) || !Path::new(&s.cwd).is_dir() {
+                // Its place among the tab's panes stays: the splits are saved by those.
+                wins.push(None);
+                continue;
+            }
             let mut cmd = vec![exe.clone(), "run-session".into()];
             if let Some(id) = &s.claude_session_id {
                 cmd.extend(["--resume".into(), id.clone()]);
+            }
+            if !s.args.is_empty() {
+                cmd.push("--".into());
+                cmd.extend(s.args.iter().cloned());
             }
             let placement = if last_win.is_some() { Placement::Vsplit } else { Placement::Tab };
             match kitty::launch(placement, &s.cwd, &cmd, last_win, false).await {
                 Ok(w) => {
                     last_win = Some(w);
                     wins.push(Some(w));
+                    sh.reopened.locked().push((saved_key(s), w, std::time::Instant::now()));
                     opened += 1;
                 }
                 Err(e) => {
-                    eprintln!("restore {}: {e:#}", s.cwd);
+                    log!("restore {}: {e:#}", s.cwd);
+                    failed.push(s.project.clone());
                     wins.push(None);
                 }
             }
         }
         if let Some(tree) = tab.first().and_then(|s| s.split.as_ref()).and_then(|t| tree_to_windows(t, &wins)) {
             if let Err(e) = kitty::kitten(&["arrange", &tree.to_string()]).await {
-                eprintln!("restore: arranging a tab: {e:#}");
+                log!("restore: arranging a tab: {e:#}");
+            }
+        }
+        if let (Some(name), Some(win)) = (tab.first().and_then(|s| s.tab_name.as_ref()), last_win) {
+            if let Err(e) = kitty::kitten(&["rename", "window", &win.to_string(), &json!(name).to_string()]).await {
+                log!("restore: naming a tab: {e:#}");
             }
         }
     }
-    Ok(json!({ "ok": true, "opened": opened }))
+    let mut why = vec![];
+    if !gone.is_empty() {
+        let list: Vec<&str> = gone.iter().map(|s| s.cwd.as_str()).collect();
+        why.push(format!("not reopened, the folder is gone: {}", list.join(", ")));
+    }
+    if !failed.is_empty() {
+        why.push(format!("kitty could not open: {}", failed.join(", ")));
+    }
+    let mut out = json!({ "ok": opened > 0, "opened": opened });
+    if !why.is_empty() {
+        out["reason"] = why.join("; ").into();
+        if sh.cfg().notify {
+            // Ctrl+Shift+R has nowhere else to say it.
+            notify::note("Not everything could be restored".into(), why.join("\n"));
+        }
+    }
+    Ok(out)
 }
 
 /// The saved panes by tab, in the order each tab first appears. The split tree
@@ -1575,6 +1909,8 @@ pub fn still_closed(saved: &[SavedSession], open: &[Session]) -> Vec<SavedSessio
 }
 
 fn save_workspace(sh: &Sh) {
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.locked();
     // With no deck there is nothing to save, and an empty list would wipe the last one.
     if sh.demo || !sh.deck_open() {
         return;
@@ -1589,15 +1925,19 @@ fn save_workspace(sh: &Sh) {
         .map(|s| {
             // Panes in one kitty tab share their tab id; unknown panes get a tab of their own.
             let group = s.kitty_window.and_then(|w| layout.get(&w).copied()).unwrap_or(s.index as u64 + 10_000);
-            SavedSession { cwd: s.cwd.clone(), claude_session_id: s.claude_session_id.clone(), project: s.project.clone(), group, split: None }
+            SavedSession { cwd: s.cwd.clone(), claude_session_id: s.claude_session_id.clone(), project: s.project.clone(), group, split: None, tab_name: None, args: s.args.clone() }
         })
         .collect();
     let windows: Vec<Option<u64>> = st.sessions.iter().filter(|s| s.status != Status::Exited).map(|s| s.kitty_window).collect();
+    let names: HashMap<u64, String> = st.tabs.iter().filter(|t| !t.name.is_empty()).map(|t| (t.id, t.name.clone())).collect();
     drop(st);
     attach_splits(&mut saved, &windows, &trees);
+    attach_names(&mut saved, &names);
     *SAVED_TREES.locked() = trees;
     if let Ok(body) = serde_json::to_string_pretty(&saved) {
-        let _ = write_atomic(&paths::workspace_file(), body.as_bytes());
+        if let Err(e) = write_atomic(&paths::workspace_file(), body.as_bytes()) {
+            log!("the workspace could not be saved: {e}");
+        }
     }
 }
 
@@ -1632,6 +1972,16 @@ pub fn attach_splits(saved: &mut [SavedSession], windows: &[Option<u64>], trees:
             continue;
         }
         saved[members[0]].split = map_tree(tree, &|w| place.get(&w).copied());
+    }
+}
+
+/// Put each named workspace's name (by kitty tab) on its first saved pane.
+fn attach_names(saved: &mut [SavedSession], names: &HashMap<u64, String>) {
+    let mut done = HashSet::new();
+    for s in saved {
+        if done.insert(s.group) {
+            s.tab_name = names.get(&s.group).cloned();
+        }
     }
 }
 
@@ -1842,7 +2192,9 @@ async fn model_loop(sh: Sh) {
 /// saved workspace. Runs serially so kitty never gets a burst of commands.
 async fn sync_loop(sh: Sh) {
     let mut applied: HashMap<TintTarget, &'static str> = HashMap::new();
-    let mut last_sessions: Vec<(String, Option<u64>, Option<String>)> = vec![];
+    /// What of a session the saved workspace holds: a change of it is worth saving.
+    type Saved = (String, Option<u64>, Option<String>, bool, String);
+    let mut last_sessions: Vec<Saved> = vec![];
     let mut deck_epoch = 0;
     let mut border: Option<&'static str> = None;
     loop {
@@ -1873,7 +2225,7 @@ async fn sync_loop(sh: Sh) {
         }
         let (wanted, sessions) = {
             let st = sh.store.locked();
-            let sessions: Vec<_> = st.sessions.iter().map(|s| (s.sid.clone(), s.kitty_window, s.claude_session_id.clone())).collect();
+            let sessions: Vec<_> = st.sessions.iter().map(|s| (s.sid.clone(), s.kitty_window, s.claude_session_id.clone(), s.status == Status::Exited, s.cwd.clone())).collect();
             (tab_tints(&st.sessions), sessions)
         };
         if sh.cfg().color_tabs {
@@ -1972,12 +2324,15 @@ struct Watched {
     path: Option<String>,
     win: Option<u64>,
     last_event: u64,
-    /// Waiting on you (no spinner to look for), as opposed to working.
+    /// Its screen is worth a look: it is working (a session waiting on you has no spinner),
+    /// and its Claude doesn't say itself when you stop it.
+    look: bool,
+    /// Waiting on you.
     waiting: bool,
 }
 
-/// Claude fires no hook when you stop it with Esc, so a session would stay green.
-/// Two signals catch it:
+/// Claude Code before 2.1.335 fires no hook when you stop it with Esc, so a session would
+/// stay green. Two signals catch it (with a newer one, the first is a safety net):
 ///  - the transcript gets a "[Request interrupted by user]" record (when Claude had
 ///    already started answering);
 ///  - Claude's footer stops saying "esc to interrupt". This also covers cancelling
@@ -2004,6 +2359,7 @@ async fn interrupt_loop(sh: Sh) {
                     path: s.transcript_path.clone(),
                     win: s.kitty_window,
                     last_event: s.last_event,
+                    look: s.status == Status::Working && !s.interrupt_hook,
                     waiting: s.status == Status::NeedsYou,
                 })
                 .collect()
@@ -2012,7 +2368,7 @@ async fn interrupt_loop(sh: Sh) {
         sizes.retain(|k, _| live.contains(k));
         turns.retain(|k, _| live.contains(k));
         footer.retain(&live);
-        for Watched { sid, path, win, last_event, waiting } in &working {
+        for Watched { sid, path, win, last_event, look, waiting } in &working {
             let mut stopped = false;
             // Whether Claude has written anything this turn, as of the last look at the file.
             let mut answered = false;
@@ -2043,7 +2399,7 @@ async fn interrupt_loop(sh: Sh) {
             // Once Claude has answered, an Esc leaves its mark in the transcript, so the
             // screen is only needed before that: long thinking, a scrolled-back pane or a
             // tall task list hide the spinner, and must not put a busy session to sleep.
-            if !stopped && !*waiting && !answered && now.saturating_sub(*last_event) > 1500 {
+            if !stopped && *look && !answered && now.saturating_sub(*last_event) > 1500 {
                 if let Some(win) = win {
                     if let Ok(text) = kitty::rc(&["get-text", &format!("--match=id:{win}"), "--extent=screen"]).await {
                         stopped = footer.look(sid, &text);
@@ -2109,6 +2465,20 @@ pub fn pane_view_in_ls(ls: &str, win: u64) -> Option<PaneView> {
     None
 }
 
+/// With several deck windows (a workspace popped out): the topic in the title of the one
+/// holding pane `win`, by which KWin can tell them apart. None with only one.
+pub fn window_title_in_ls(ls: &str, win: u64) -> Option<String> {
+    let v: Value = serde_json::from_str(ls).ok()?;
+    let windows = v.as_array().filter(|w| w.len() > 1)?;
+    let tabs = |os: &Value| os["tabs"].as_array().cloned().unwrap_or_default();
+    let panes = |tab: &Value| tab["windows"].as_array().cloned().unwrap_or_default();
+    let os = windows.iter().find(|os| tabs(os).iter().any(|t| panes(t).iter().any(|w| w["id"].as_u64() == Some(win))))?;
+    // kitty titles a window after the active pane of its active tab.
+    let tab = tabs(os).into_iter().find(|t| t["is_active"] == true)?;
+    let pane = panes(&tab).into_iter().find(|w| w["is_active"] == true)?;
+    Some(crate::state::topic(pane["title"].as_str()?).to_string()).filter(|t| !t.is_empty())
+}
+
 /// Whether a session is on screen right now: its pane is drawn, and the deck window is
 /// in front of you, because it has the keyboard or (KWin says) it is shown on this
 /// desktop, not minimized and not mostly covered. In doubt, it is not: a notification
@@ -2118,7 +2488,9 @@ async fn on_screen(sh: &Sh, win: Option<u64>) -> bool {
     let Ok(ls) = kitty::rc(&["ls"]).await else { return false };
     match pane_view_in_ls(&ls, win) {
         Some(PaneView { drawn: true, kitty_focused: true }) => true,
-        Some(PaneView { drawn: true, kitty_focused: false }) => kwin::deck_shown().await.unwrap_or(false),
+        Some(PaneView { drawn: true, kitty_focused: false }) => {
+            kwin::deck_shown(window_title_in_ls(&ls, win).as_deref()).await.unwrap_or(false)
+        },
         _ => false,
     }
 }
@@ -2162,7 +2534,8 @@ async fn focus_loop(sh: Sh) {
         if st.peeking {
             continue;
         }
-        eprintln!("focus: daemon believed {believed:?}, kitty says {actual:?}; correcting");
+        let unseen = actual.and_then(|w| st.by_window(w)).filter(|s| !s.seen).map(|s| s.sid.clone());
+        log!("focus: daemon believed {believed:?}, kitty says {actual:?}; correcting");
         if let Some(w) = believed {
             st.focus_changed(w, false);
         }
@@ -2171,7 +2544,8 @@ async fn focus_loop(sh: Sh) {
         }
         st.rev += 1;
         drop(st);
-        changed(&sh, vec![]);
+        // You are looking at it after all: its notification goes.
+        acked(&sh, unseen);
     }
 }
 
@@ -2276,7 +2650,7 @@ pub fn transcript_turn(path: &Path) -> Result<Turn> {
         if !matches!(kind, Some("user" | "assistant")) {
             return None;
         }
-        if line.contains("[Request interrupted by user") {
+        if kind == Some("user") && is_interrupt_marker(v.pointer("/message/content")) {
             return Some(Turn::Interrupted);
         }
         let tool_result = v.pointer("/message/content").and_then(Value::as_array).is_some_and(|c| {
@@ -2285,6 +2659,18 @@ pub fn transcript_turn(path: &Path) -> Result<Turn> {
         Some(if kind == Some("assistant") || tool_result { Turn::Answered } else { Turn::NotYet })
     })?;
     Ok(turn.unwrap_or(Turn::NotYet))
+}
+
+/// Whether a message is Claude Code's own "[Request interrupted by user]" ("… for tool use]"):
+/// a text that starts with it. A tool's result, or a prompt, may well quote it (this very
+/// file does).
+fn is_interrupt_marker(content: Option<&Value>) -> bool {
+    const MARKER: &str = "[Request interrupted by user";
+    match content {
+        Some(Value::String(s)) => s.starts_with(MARKER),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.starts_with(MARKER))),
+        _ => false,
+    }
 }
 
 /// The first record, from the end of a transcript, that `pick` makes something of.
@@ -2376,34 +2762,67 @@ pub fn check_sendable(status: Status, text: &str) -> Result<()> {
     }
 }
 
-/// Which sessions are owed a reminder (first) and a phone ping (second) at `now`.
-/// Marks the reminders as given; `phoned` remembers the pings already sent. A wait that
-/// matured while you were in the deck is marked done without bothering you.
-pub fn reminders_due(
-    sessions: &mut [Session],
-    phoned: &mut HashSet<(String, u64)>,
-    now: u64,
-    remind: u64,
-    phone: u64,
-    in_deck: bool,
-) -> (Vec<Session>, Vec<Session>) {
-    let (mut due, mut phone_due) = (vec![], vec![]);
-    for s in sessions.iter_mut() {
-        if s.seen || !s.status.wants_attention() {
+/// Which sessions a reminder (first) and a phone ping (second) are due for at `now`, were
+/// you not at the deck. Nothing is marked: that is for when it has really been sent.
+/// A reminder counts from when you were told, so it never comes as the first you hear of it.
+pub fn reminders_due(sessions: &[Session], now: u64, remind: u64, phone: u64) -> (Vec<Session>, Vec<Session>) {
+    let waiting = || sessions.iter().filter(|s| !s.seen && s.status.wants_attention());
+    let due = waiting()
+        .filter(|s| remind > 0 && s.status == Status::NeedsYou && !s.reminded)
+        .filter(|s| s.notified.is_some_and(|told| now.saturating_sub(told) >= remind))
+        .cloned()
+        .collect();
+    let phone_due = waiting().filter(|s| phone > 0 && !s.phoned && now.saturating_sub(s.since) >= phone).cloned().collect();
+    (due, phone_due)
+}
+
+/// How long you must have been away from the deck before what was held back is sent: a
+/// glance at another window isn't leaving.
+const OWED_AFTER_MS: u64 = 10_000;
+
+/// A session finished or asked while you were in the deck, or had it on screen, and got no
+/// notification: you could see it. If you then leave without having looked at it, you get
+/// it after all.
+async fn owed_loop(sh: Sh) {
+    // Per session: since when you have been away from it, and when to look at the screen again.
+    let mut away: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tick.tick().await;
+        let (owed, all, in_deck) = {
+            let st = sh.store.locked();
+            let owed: Vec<Session> = st.sessions.iter().filter(|s| s.owed && !s.seen && s.status.wants_attention()).cloned().collect();
+            (owed, st.sessions.clone(), st.user_in_deck())
+        };
+        away.retain(|sid, _| owed.iter().any(|s| s.sid == *sid));
+        if owed.is_empty() || !sh.cfg().notify {
             continue;
         }
-        let waited = now.saturating_sub(s.since);
-        if remind > 0 && !s.reminded && waited >= remind && s.status == Status::NeedsYou {
-            s.reminded = true;
-            if !in_deck {
-                due.push(s.clone());
-            }
+        let locked = in_deck && kwin::screen_locked().await;
+        if in_deck && !locked {
+            away.clear();
+            continue;
         }
-        if phone > 0 && waited >= phone && !in_deck && phoned.insert((s.sid.clone(), s.since)) {
-            phone_due.push(s.clone());
+        let now = now_ms();
+        for s in owed {
+            let (since, look_at) = away.entry(s.sid.clone()).or_insert((now, 0));
+            if now.saturating_sub(*since) < OWED_AFTER_MS || now < *look_at {
+                continue;
+            }
+            if !locked && on_screen(&sh, s.kitty_window).await && !kwin::screen_locked().await {
+                *look_at = now + 15_000;
+                continue;
+            }
+            {
+                let mut st = sh.store.locked();
+                let Some(cur) = st.get_mut(&s.sid).filter(|c| c.owed && !c.seen && c.since == s.since) else { continue };
+                cur.owed = false;
+                cur.notified = Some(now);
+            }
+            log!("notify {} {}: sent, held back for {} s", short(&s.sid), s.status.label(), now.saturating_sub(s.since) / 1000);
+            notify::session(&s, &notify::label(&s, &all), false, sh.open_tx.clone());
         }
     }
-    (due, phone_due)
 }
 
 /// A session the background loop looks in on: what it needs to see what still runs.
@@ -2413,14 +2832,24 @@ struct BgWatched {
     win: Option<u64>,
     transcript: Option<String>,
     agent_ids: Vec<String>,
+    /// Look at its screen for Claude picking the results up: an older Claude, whose hooks may
+    /// not say so.
+    look: bool,
 }
 
 /// Follow the sessions waiting on background work: what still runs, and when it has
 /// all finished without Claude picking up, that it is your turn after all.
 async fn background_loop(sh: Sh) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut last = now_ms();
     loop {
         tick.tick().await;
+        let now = now_ms();
+        let gap = now.saturating_sub(std::mem::replace(&mut last, now));
+        if gap > 60_000 {
+            sh.store.locked().slept(gap);
+        }
+        look_for_approvals(&sh).await;
         let waiting: Vec<BgWatched> = {
             let st = sh.store.locked();
             st.sessions
@@ -2432,6 +2861,7 @@ async fn background_loop(sh: Sh) {
                     win: s.kitty_window,
                     transcript: s.transcript_path.clone(),
                     agent_ids: s.bg_agents.iter().map(|a| a.id.clone()).collect(),
+                    look: !s.bg_known,
                 })
                 .collect()
         };
@@ -2439,7 +2869,7 @@ async fn background_loop(sh: Sh) {
             continue;
         }
         let mut looked: Vec<(String, Vec<String>, Vec<String>, bool)> = vec![];
-        for BgWatched { sid, pid, win, transcript, agent_ids } in waiting {
+        for BgWatched { sid, pid, win, transcript, agent_ids, look } in waiting {
             // An agent that handed its report back is not running, whatever its hooks said.
             let done = match transcript {
                 Some(t) if !agent_ids.is_empty() => {
@@ -2455,7 +2885,7 @@ async fn background_loop(sh: Sh) {
             };
             // Once nothing runs any more, has Claude woken up to look at the results?
             let mut busy = false;
-            if shells.is_empty() && !agents {
+            if look && shells.is_empty() && !agents {
                 if let Some(win) = win {
                     if let Ok(text) = kitty::rc(&["get-text", &format!("--match=id:{win}"), "--extent=screen"]).await {
                         busy = screen_shows_busy(&text);
@@ -2481,6 +2911,21 @@ async fn background_loop(sh: Sh) {
     }
 }
 
+/// A permission question about a command that is now running was answered with yes.
+async fn look_for_approvals(sh: &Sh) {
+    let asked: Vec<(String, u32)> = {
+        let st = sh.store.locked();
+        st.sessions.iter().filter(|s| s.status == Status::NeedsYou && s.pending_command.is_some()).filter_map(|s| Some((s.sid.clone(), s.claude_pid?))).collect()
+    };
+    for (sid, pid) in asked {
+        let shells = tokio::task::spawn_blocking(move || crate::procs::background_shells(pid)).await.unwrap_or_default();
+        let t = sh.store.locked().approved(&sid, &shells, now_ms());
+        if t.is_some() {
+            changed(sh, t.into_iter().collect());
+        }
+    }
+}
+
 /// Re-notify (and optionally ping the phone) for sessions left waiting unseen.
 ///
 /// The reminder is for a session that is *blocked* on you, because that is work standing
@@ -2488,32 +2933,49 @@ async fn background_loop(sh: Sh) {
 /// notification is still in Plasma's history. Nothing is sent while you are in front of
 /// the deck: the tinted tab and the island are in your face already.
 async fn reminder_loop(sh: Sh) {
-    let mut phoned: HashSet<(String, u64)> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
         tick.tick().await;
+        crate::logline::rotate(&paths::log_file());
+        crate::logline::rotate(&paths::kitty_log());
         let now = now_ms();
         let cfg = sh.cfg();
         let remind = cfg.remind_after_min.saturating_mul(60_000);
         let phone = cfg.kdeconnect_after_min.saturating_mul(60_000);
-        let (due, phone_due, all);
-        {
-            let mut st = sh.store.locked();
-            let in_deck = st.user_in_deck();
-            // Forget pings for waits that are over.
-            phoned.retain(|(sid, since)| st.get(sid).is_some_and(|s| s.since == *since && !s.seen));
-            (due, phone_due) = reminders_due(&mut st.sessions, &mut phoned, now, remind, phone, in_deck);
-            all = st.sessions.clone();
+        let (due, phone_due, all, in_deck) = {
+            let st = sh.store.locked();
+            let (due, phone_due) = reminders_due(&st.sessions, now, if cfg.notify { remind } else { 0 }, phone);
+            (due, phone_due, st.sessions.clone(), st.user_in_deck())
+        };
+        if due.is_empty() && phone_due.is_empty() {
+            continue;
+        }
+        let locked = kwin::screen_locked().await;
+        if in_deck && !locked {
+            continue;
         }
         for s in due {
-            if cfg.notify && !on_screen(&sh, s.kitty_window).await {
-                notify::session(&s, &notify::label(&s, &all), true, sh.open_tx.clone());
-            }
-        }
-        for s in phone_due {
-            if on_screen(&sh, s.kitty_window).await {
+            if !locked && on_screen(&sh, s.kitty_window).await {
                 continue;
             }
+            if let Some(cur) = sh.store.locked().get_mut(&s.sid).filter(|c| !c.seen && c.since == s.since) {
+                cur.reminded = true;
+            } else {
+                continue;
+            }
+            log!("remind {}", short(&s.sid));
+            notify::session(&s, &notify::label(&s, &all), true, sh.open_tx.clone());
+        }
+        for s in phone_due {
+            if !locked && on_screen(&sh, s.kitty_window).await {
+                continue;
+            }
+            if let Some(cur) = sh.store.locked().get_mut(&s.sid).filter(|c| !c.seen && c.since == s.since) {
+                cur.phoned = true;
+            } else {
+                continue;
+            }
+            log!("phone {}", short(&s.sid));
             notify::kdeconnect(format!("Claude: {} — {} ({} min)", notify::label(&s, &all), s.status.label(), now.saturating_sub(s.since) / 60_000));
         }
     }
@@ -2523,16 +2985,33 @@ async fn reminder_loop(sh: Sh) {
 /// (see `usage`); the clock is the daemon's own, so it works with no session open.
 async fn usage_loop(sh: Sh) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut shown = None;
+    let mut looked: Option<std::time::Instant> = None;
     loop {
         tick.tick().await;
         let now = now_ms();
+        // Once a minute: Claude Code writes that file all the time.
+        if !sh.demo && looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            looked = Some(std::time::Instant::now());
+            sh.free_reset.locked().look(now);
+        }
+        // Found, or run out.
+        let offer = sh.free_reset.locked().on_offer(now);
+        if offer != shown {
+            shown = offer;
+            usage_changed(&sh);
+            if offer.is_none() {
+                notify::dismiss(notify::FREE_RESET);
+            }
+        }
         let cfg = sh.cfg();
         let (resets, others, moved) = {
             let mut t = sh.usage.locked();
             let before = t.clone();
             let resets = t.due(now, cfg.usage_reset_min_percent as f64, 60 * 60_000);
             let others: Vec<_> = usage::Kind::ALL.iter().filter_map(|k| t.get(*k).map(|w| (*k, w))).collect();
-            // Windows that reset quietly are forgotten too.
+            // Windows that reset quietly are over too. Saved before anything is said, so it is
+            // said once whatever happens next.
             let moved = *t != before;
             if moved && !sh.demo {
                 t.save();
@@ -2541,6 +3020,9 @@ async fn usage_loop(sh: Sh) {
         };
         if moved {
             usage_changed(&sh);
+        }
+        if cfg.notify_usage_reset {
+            remind_of_free_reset(&sh, &cfg, now, &others);
         }
         if resets.is_empty() {
             continue;
@@ -2554,16 +3036,35 @@ async fn usage_loop(sh: Sh) {
             body.push_str(&format!("
 The {} limit reset too.", r.kind.long()));
         }
-        eprintln!("usage: {summary}");
+        log!("usage: {summary}");
         if cfg.notify && cfg.notify_usage_reset {
             notify::usage_reset(summary.clone(), body);
         }
-        if cfg.sounds && cfg.notify_usage_reset {
+        let good_news = !usage::still_out(lead, other);
+        if cfg.sounds && cfg.notify_usage_reset && good_news {
             notify::sound(&cfg.sound_usage_reset);
         }
-        if cfg.kdeconnect_after_min > 0 && cfg.notify_usage_reset {
+        if cfg.kdeconnect_after_min > 0 && cfg.notify_usage_reset && good_news {
             notify::kdeconnect(summary);
         }
+    }
+}
+
+/// Tell you about the free limit reset you have, closer and closer to when it runs out. It is
+/// never used for you: that can't be undone, only claude.ai can do it, and nothing says
+/// whether it is the one you mean.
+fn remind_of_free_reset(sh: &Sh, cfg: &Config, now: u64, windows: &[(usage::Kind, usage::Window)]) {
+    let Some(left) = sh.free_reset.locked().remind(now) else { return };
+    let (summary, body) = usage::free_reset_reminder(left, windows);
+    log!("usage: {summary}");
+    if cfg.notify {
+        notify::free_reset(summary.clone(), body, left <= 15 * 60_000, sh.open_tx.clone());
+    }
+    if cfg.sounds {
+        notify::sound(&cfg.sound_usage_reset);
+    }
+    if cfg.kdeconnect_after_min > 0 {
+        notify::kdeconnect(summary);
     }
 }
 
@@ -2761,7 +3262,7 @@ mod tests {
 
     #[test]
     fn hook_settings_cover_every_event() {
-        let v = hook_settings_json(Path::new("/opt/claude-deck"), None);
+        let v = hook_settings_json(Path::new("/opt/claude-deck"), None, None);
         for ev in HOOK_EVENTS {
             let h = &v["hooks"][ev][0]["hooks"][0];
             assert_eq!(h["command"], "'/opt/claude-deck' hook", "{ev}");
@@ -2789,7 +3290,7 @@ mod tests {
     fn hook_command_survives_the_shell() {
         // Claude runs the command through sh; a quote or space in the path must not break it.
         let exe = "/tmp/it's a dir/claude-deck";
-        let v = hook_settings_json(Path::new(exe), None);
+        let v = hook_settings_json(Path::new(exe), None, None);
         let cmd = v["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
         let quoted = cmd.strip_suffix(" hook").unwrap();
         let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {quoted}")).output().unwrap();
@@ -2798,13 +3299,14 @@ mod tests {
 
     #[test]
     fn deck_sessions_report_usage_and_keep_your_status_line() {
-        let v = hook_settings_json(Path::new("/opt/claude-deck"), None);
+        let v = hook_settings_json(Path::new("/opt/claude-deck"), None, None);
         assert_eq!(v["statusLine"]["type"], "command");
         assert_eq!(v["statusLine"]["command"], "'/opt/claude-deck' statusline");
 
         // Yours stays the one that is shown, whatever quotes it contains.
         let mine = r#"echo "it's $(date +%Y)""#;
-        let v = hook_settings_json(Path::new("/opt/claude-deck"), Some(mine));
+        let v = hook_settings_json(Path::new("/opt/claude-deck"), Some(&json!({"type": "command", "command": mine, "padding": 2})), None);
+        assert_eq!(v["statusLine"]["padding"], 2, "its other options too");
         let cmd = v["statusLine"]["command"].as_str().unwrap();
         let rest = cmd.strip_prefix("'/opt/claude-deck' statusline --chain ").unwrap();
         let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {rest}")).output().unwrap();
@@ -2820,7 +3322,7 @@ mod tests {
             unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &d) };
             user_statusline()
         };
-        assert_eq!(read(r#"{"statusLine": {"type": "command", "command": "~/bin/sl.sh", "padding": 0}}"#).as_deref(), Some("~/bin/sl.sh"));
+        assert_eq!(read(r#"{"statusLine": {"type": "command", "command": "~/bin/sl.sh", "padding": 0}}"#).unwrap()["command"], "~/bin/sl.sh");
         assert_eq!(read(r#"{"model": "opus"}"#), None);
         assert_eq!(read("not json"), None);
         assert_eq!(read(r#"{"statusLine": {"type": "other"}}"#), None);
@@ -2872,7 +3374,12 @@ mod tests {
             args: vec!["--model".into(), "sonnet".into()],
             sid: Some("s1".into()),
             minimized: true,
+            cloud: false,
         };
+        let cloud = FirstPane { cwd: Some("/p/api".into()), cloud: true, ..FirstPane::default() };
+        assert_eq!(cloud.command().1[1..], ["run-session", "--teleport"]);
+        let cloud = FirstPane { cloud: true, ..FirstPane::default() };
+        assert_eq!(cloud.command().1[1..], ["pick", "--exec", "--cloud"], "into which project?");
         assert_eq!(voice.command().1[1..], ["run-session", "--sid", "s1", "--prompt", "fix it", "--", "--model", "sonnet"], "a voice prompt, even from home");
         assert_eq!(prompted_session("hi", &[], None)[1..], ["run-session", "--prompt", "hi", "--"]);
     }
@@ -2927,10 +3434,10 @@ mod tests {
     #[test]
     fn restore_skips_what_is_already_open() {
         let saved = vec![
-            SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c-a".into()), project: "a".into(), group: 1, split: None },
-            SavedSession { cwd: "/p/b".into(), claude_session_id: Some("c-b".into()), project: "b".into(), group: 1, split: None },
-            SavedSession { cwd: "/p/c".into(), claude_session_id: None, project: "c".into(), group: 2, split: None },
-            SavedSession { cwd: "/p/d".into(), claude_session_id: None, project: "d".into(), group: 3, split: None },
+            SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c-a".into()), project: "a".into(), group: 1, split: None, tab_name: None, args: vec![] },
+            SavedSession { cwd: "/p/b".into(), claude_session_id: Some("c-b".into()), project: "b".into(), group: 1, split: None, tab_name: None, args: vec![] },
+            SavedSession { cwd: "/p/c".into(), claude_session_id: None, project: "c".into(), group: 2, split: None, tab_name: None, args: vec![] },
+            SavedSession { cwd: "/p/d".into(), claude_session_id: None, project: "d".into(), group: 3, split: None, tab_name: None, args: vec![] },
         ];
         let mut open_a = session("x", 1, None, Status::YourTurn, true);
         open_a.claude_session_id = Some("c-a".into());
@@ -3122,7 +3629,7 @@ mod tests {
 
     #[test]
     fn a_tabs_splits_are_saved_by_pane_place_and_restored_onto_new_windows() {
-        let pane = |cwd: &str, group| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group, split: None };
+        let pane = |cwd: &str, group| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group, split: None, tab_name: None, args: vec![] };
         let mut saved = vec![pane("/a", 7), pane("/b", 8), pane("/c", 7), pane("/d", 7)];
         let windows = vec![Some(11), Some(12), Some(13), Some(14)];
         // Tab 7: /a on the left, /c over /d on the right.
@@ -3152,8 +3659,19 @@ mod tests {
     }
 
     #[test]
+    fn a_workspaces_name_is_saved_once_with_its_first_pane() {
+        let pane = |cwd: &str, group| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group, split: None, tab_name: None, args: vec![] };
+        let mut saved = vec![pane("a", 1), pane("b", 2), pane("c", 2)];
+        attach_names(&mut saved, &HashMap::from([(2, "Games".to_string()), (9, "gone".to_string())]));
+        assert_eq!(saved.iter().map(|s| s.tab_name.as_deref()).collect::<Vec<_>>(), vec![None, Some("Games"), None]);
+        let text = serde_json::to_string(&saved).unwrap();
+        let back: Vec<SavedSession> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back[1].tab_name.as_deref(), Some("Games"));
+    }
+
+    #[test]
     fn a_split_with_an_unsaved_pane_is_not_saved() {
-        let pane = |cwd: &str| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group: 7, split: None };
+        let pane = |cwd: &str| SavedSession { cwd: cwd.into(), claude_session_id: None, project: cwd.into(), group: 7, split: None, tab_name: None, args: vec![] };
         let mut saved = vec![pane("/a"), pane("/b")];
         // Window 99 is a plain shell, not a session.
         let tree = json!({"h": true, "bias": 0.5, "one": 11, "two": {"h": false, "bias": 0.5, "one": 12, "two": 99}});
@@ -3165,7 +3683,7 @@ mod tests {
     fn closed_workspaces_keep_the_last_ten_without_copies() {
         let ws = |t: u64, cwds: &[&str]| ClosedWorkspace {
             closed_at: t,
-            sessions: cwds.iter().map(|c| SavedSession { cwd: (*c).into(), claude_session_id: Some(format!("id{c}")), project: (*c).into(), group: 1, split: None }).collect(),
+            sessions: cwds.iter().map(|c| SavedSession { cwd: (*c).into(), claude_session_id: Some(format!("id{c}")), project: (*c).into(), group: 1, split: None, tab_name: None, args: vec![] }).collect(),
         };
         let mut h = vec![];
         for i in 0..12 {
@@ -3184,7 +3702,7 @@ mod tests {
 
     #[test]
     fn workspace_files_round_trip() {
-        let saved = vec![SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c".into()), project: "a".into(), group: 3, split: None }];
+        let saved = vec![SavedSession { cwd: "/p/a".into(), claude_session_id: Some("c".into()), project: "a".into(), group: 3, split: None, tab_name: None, args: vec![] }];
         let text = serde_json::to_string_pretty(&saved).unwrap();
         let back: Vec<SavedSession> = serde_json::from_str(&text).unwrap();
         assert_eq!((back[0].cwd.as_str(), back[0].group), ("/p/a", 3));
@@ -3255,37 +3773,97 @@ mod tests {
     }
 
     #[test]
-    fn reminders_are_for_blocked_sessions_and_never_while_you_are_in_the_deck() {
+    fn reminders_are_for_blocked_sessions_you_were_told_about() {
+        let five_min = 300_000;
         let mut blocked = session("blocked", 1, None, Status::NeedsYou, false);
-        blocked.since = 1_000;
+        (blocked.since, blocked.notified) = (1_000, Some(1_000));
         let mut done = session("done", 2, None, Status::YourTurn, false);
-        done.since = 1_000;
+        (done.since, done.notified) = (1_000, Some(1_000));
         let mut seen = session("seen", 3, None, Status::NeedsYou, true);
-        seen.since = 1_000;
+        (seen.since, seen.notified) = (1_000, Some(1_000));
         let mut fresh = session("fresh", 4, None, Status::NeedsYou, false);
-        fresh.since = 290_000;
-        let mut all = vec![blocked, done, seen, fresh];
-        let (mut phoned, five_min, now) = (HashSet::new(), 300_000, 301_000);
+        (fresh.since, fresh.notified) = (290_000, Some(290_000));
+        // Held back while you were in the deck: a "still waiting" must not be the first you hear.
+        let mut held = session("held", 5, None, Status::NeedsYou, false);
+        (held.since, held.owed) = (1_000, true);
+        let mut all = vec![blocked, done, seen, fresh, held];
+        let names = |v: &[Session]| v.iter().map(|s| s.kitty_window).collect::<Vec<_>>();
+        let ids = |v: &[usize], all: &[Session]| v.iter().map(|i| all[*i].kitty_window).collect::<Vec<_>>();
 
-        // In the deck: nothing, but the wait counts as reminded (no pop as you leave). A
-        // phone ping is for being away from the computer: it is not held back for later.
-        let (due, phone) = reminders_due(&mut all, &mut phoned, now, five_min, five_min, true);
-        assert!(due.is_empty() && phone.is_empty());
-        assert!(all[0].reminded);
-        let (due, _) = reminders_due(&mut all, &mut phoned, now, five_min, 0, false);
-        assert!(due.is_empty(), "already counted");
-
-        // Away: only the blocked one, once. The finished one gets no reminder, but does get a phone ping.
-        let mut all = vec![all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone()];
-        all[0].reminded = false;
-        let (due, phone) = reminders_due(&mut all, &mut phoned, now, five_min, five_min, false);
-        let names = |v: &[Session]| v.iter().map(|s| s.sid.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&due), [all[0].sid.clone()]);
-        assert_eq!(names(&phone), [all[0].sid.clone(), all[1].sid.clone()]);
-        let (due, phone) = reminders_due(&mut all, &mut phoned, now + 10_000, five_min, five_min, false);
-        assert!(due.is_empty() && phone.is_empty(), "once per wait");
+        // Only the blocked one. The finished one gets no reminder, but does get a phone ping.
+        let (due, phone) = reminders_due(&all, 301_000, five_min, five_min);
+        assert_eq!(names(&due), ids(&[0], &all));
+        assert_eq!(names(&phone), ids(&[0, 1, 4], &all));
+        // Asking marks nothing: one that could not be sent (you were in the deck) stays due.
+        assert_eq!(reminders_due(&all, 311_000, five_min, 0).0.len(), 1);
+        // Sent, it is over.
+        (all[0].reminded, all[0].phoned) = (true, true);
+        let (due, phone) = reminders_due(&all, 311_000, five_min, five_min);
+        assert!(due.is_empty());
+        assert_eq!(names(&phone), ids(&[1, 4], &all));
+        // Told at last, the held one is reminded about five minutes after that.
+        all[4].notified = Some(400_000);
+        assert!(!names(&reminders_due(&all, 600_000, five_min, 0).0).contains(&all[4].kitty_window));
+        assert!(names(&reminders_due(&all, 700_000, five_min, 0).0).contains(&all[4].kitty_window));
         // Switched off.
-        let (due, phone) = reminders_due(&mut all, &mut HashSet::new(), now, 0, 0, false);
+        let (due, phone) = reminders_due(&all, 900_000, 0, 0);
         assert!(due.is_empty() && phone.is_empty());
+    }
+
+    #[test]
+    fn newer_hooks_are_only_registered_with_a_claude_that_knows_them() {
+        let events = |v| hook_settings_json(Path::new("/x"), None, v)["hooks"].as_object().unwrap().clone();
+        for (ev, _) in NEWER_HOOK_EVENTS {
+            assert!(events(Some((2, 1, 358))).contains_key(*ev), "{ev}");
+            assert!(!events(Some((2, 1, 334))).contains_key(*ev), "an older one warns about it");
+            assert!(!events(None).contains_key(*ev), "unknown: as if older");
+        }
+    }
+
+    #[test]
+    fn quoting_the_interrupt_marker_is_not_an_interrupt() {
+        let dir = tmpdir("marker");
+        let p = dir.join("t.jsonl");
+        let marker = "[Request interrupted by user]";
+        let line = |v: Value| std::fs::write(&p, format!("{v}\n")).unwrap();
+        line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": format!("if line.contains(\"{marker}\")")}]}}));
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Answered);
+        line(json!({"type": "user", "message": {"content": format!("what does {marker} mean?")}}));
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::NotYet);
+        line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": marker}]}}));
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Answered);
+        line(json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}));
+        assert_eq!(transcript_turn(&p).unwrap(), Turn::Interrupted);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_moved_conversation_goes_to_the_pane_that_shows_it() {
+        let mut st = Store::default();
+        for (sid, win, id) in [("a", 1, "conv-a"), ("b", 2, "conv-b")] {
+            st.register(sid, Some(win), &format!("/p/{sid}"), 1);
+            st.apply_hook(sid, None, &json!({"hook_event_name": "SessionStart", "session_id": id, "cwd": format!("/p/{sid}")}), 2);
+        }
+        let hook = |id: &str, cwd: &str| json!({"hook_event_name": "Stop", "session_id": id, "cwd": cwd});
+        let home = |st: &Store, sid: &str, p: &Value, attached| home_of_moved(st, sid, p, attached);
+        // The service was started by a, so everything in it claims to be a.
+        assert_eq!(home(&st, "a", &hook("conv-b", "/p/b"), true).as_deref(), Some("b"), "known by its conversation");
+        assert_eq!(home(&st, "a", &hook("new", "/p/a"), true).as_deref(), Some("a"), "a's own, just moved");
+        assert_eq!(home(&st, "a", &hook("new", "/p/b"), true), None, "another folder's: not a's");
+        assert_eq!(home(&st, "a", &hook("new", "/p/a"), false), None, "a's Claude is gone: no pane shows it");
+        st.exited("b", Some(0), 3);
+        assert_eq!(home(&st, "a", &hook("conv-b", "/p/b"), false), None, "an ended card is not brought back");
+    }
+
+    #[test]
+    fn tells_deck_windows_apart_only_when_there_are_several() {
+        let os = |id: u64, title: &str| json!({"tabs": [{"is_active": false, "windows": []}, {"is_active": true, "windows": [
+            {"id": id, "title": "other", "is_active": false}, {"id": id + 1, "title": title, "is_active": true}]}]});
+        let one = json!([os(1, "✳ Fix the login")]).to_string();
+        let two = json!([os(1, "✳ Fix the login"), os(3, "⠐ Write docs")]).to_string();
+        assert_eq!(window_title_in_ls(&one, 1), None);
+        assert_eq!(window_title_in_ls(&two, 1).as_deref(), Some("Fix the login"));
+        assert_eq!(window_title_in_ls(&two, 4).as_deref(), Some("Write docs"));
+        assert_eq!(window_title_in_ls(&two, 9), None);
     }
 }

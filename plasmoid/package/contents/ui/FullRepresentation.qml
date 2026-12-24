@@ -34,6 +34,26 @@ PlasmaExtras.Representation {
     Layout.maximumHeight: shownHeight
     collapseMarginsHint: true
 
+    // Down and Up go from card to card (and to the rows of an opened one).
+    focus: true
+    Keys.onDownPressed: moveFocus(true)
+    Keys.onUpPressed: moveFocus(false)
+    function moveFocus(forward) {
+        const start = Window.activeFocusItem && Window.activeFocusItem.navigable ? Window.activeFocusItem : full
+        let it = start
+        for (let i = 0; i < 300 && it; i++) {
+            it = it.nextItemInFocusChain(forward)
+            if (it === start) return
+            if (it && it.navigable) {
+                it.forceActiveFocus(Qt.TabFocusReason)
+                const f = scroll.contentItem, y = it.mapToItem(body, 0, 0).y
+                if (y < f.contentY) f.contentY = y
+                else if (y + it.height > f.contentY + f.height) f.contentY = Math.min(y, y + it.height - f.height)
+                return
+            }
+        }
+    }
+
     /// As tall as the content, within reason (the list scrolls past that). Plasma
     /// sizes the popup before its content is laid out, so until then, an estimate.
     readonly property real maxHeight: Math.min(Kirigami.Units.gridUnit * 44,
@@ -298,6 +318,12 @@ PlasmaExtras.Representation {
 
         ColumnLayout {
             id: body
+            // Before the scroll view takes them for scrolling. (Not from a prompt box.)
+            Keys.onPressed: event => {
+                if ((event.key !== Qt.Key_Down && event.key !== Qt.Key_Up) || !Window.activeFocusItem.navigable) return
+                full.moveFocus(event.key === Qt.Key_Down)
+                event.accepted = true
+            }
             width: full.width - Kirigami.Units.largeSpacing * 2
             x: Kirigami.Units.largeSpacing
             spacing: Math.round(Kirigami.Units.smallSpacing * 1.5)
@@ -310,9 +336,9 @@ PlasmaExtras.Representation {
                 Layout.topMargin: Kirigami.Units.gridUnit
                 Layout.bottomMargin: Kirigami.Units.gridUnit
                 iconName: "utilities-terminal"
-                text: full.deckRoot.running ? i18n("No sessions yet")
+                text: full.deckRoot.broken ? i18n("claude-deck could not be run") : full.deckRoot.running ? i18n("No sessions yet")
                     : full.deckRoot.resident ? i18n("The deck is closed") : i18n("Claude Deck is not running")
-                explanation: full.deckRoot.running ? i18n("Meta+C opens the deck · Meta+Shift+C jumps to whatever is waiting")
+                explanation: full.deckRoot.broken ? i18n("Check its path in the widget's settings") : full.deckRoot.running ? i18n("Meta+C opens the deck · Meta+Shift+C jumps to whatever is waiting")
                     : i18n("Meta+C opens the deck · Meta+Space talks to Claude")
                 helpfulAction: full.deckRoot.running ? null : openDeck
                 Kirigami.Action {
@@ -326,15 +352,26 @@ PlasmaExtras.Representation {
                 }
             }
 
-            // A count, not the array, so cards update in place (an armed "Close?" or
-            // a hovered card survives the next state change).
+            // What the last thing you asked for ran into.
+            PlasmaComponents3.Label {
+                visible: text.length > 0
+                Layout.fillWidth: true
+                text: full.deckRoot.problem.length > 0 ? "⚠ " + full.deckRoot.problem : ""
+                textFormat: Text.PlainText
+                color: Kirigami.Theme.negativeTextColor
+                wrapMode: Text.Wrap
+            }
+
+            // Keyed by tab, so a card stays with its tab as others come, go and move (an
+            // armed "Close?", a hovered card, a prompt box with the keyboard).
             Repeater {
                 id: groupRepeater
-                model: full.shownGroups.length
+                model: KeyedModel { keys: full.shownGroups.map(g => g.key) }
                 delegate: Loader {
                     id: groupLoader
                     required property int index
-                    readonly property var group: full.shownGroups[index] || null
+                    required property string key
+                    readonly property var group: full.shownGroups.find(g => g.key === key) || null
                     Layout.fillWidth: true
                     active: group !== null
                     sourceComponent: group && group.sessions.length === 1 ? singleCard : groupCard
@@ -354,6 +391,7 @@ PlasmaExtras.Representation {
                         id: singleCard
                         SessionCard {
                             session: (groupLoader.group && groupLoader.group.sessions[0]) || full.deckRoot.noSession
+                            tabName: groupLoader.group ? groupLoader.group.name : ""
                             deckRoot: full.deckRoot
                             dnd: dragCtl
                         }
@@ -476,6 +514,7 @@ PlasmaExtras.Representation {
                 }
                 PlasmaComponents3.Label {
                     text: dragCtl.session ? i18n("Drop here to give #%1 %2 a tab of its own", dragCtl.session.index, dragCtl.session.project) : ""
+                    textFormat: Text.PlainText
                     font.weight: dragCtl.overOwnTab ? Font.DemiBold : Font.Normal
                 }
             }
@@ -518,6 +557,7 @@ PlasmaExtras.Representation {
                 }
                 PlasmaComponents3.Label {
                     text: dragCtl.session ? "#" + dragCtl.session.index + " " + dragCtl.session.project : ""
+                    textFormat: Text.PlainText
                     font.bold: true
                 }
             }

@@ -9,6 +9,7 @@ import QtQuick
 import QtQuick.Layouts
 import org.kde.plasma.components as PlasmaComponents3
 import org.kde.kirigami as Kirigami
+import "logic.js" as Logic
 
 ColumnLayout {
     id: detail
@@ -36,12 +37,25 @@ ColumnLayout {
     onStampChanged: deckRoot.fetchReply(session.sid)
     Component.onCompleted: deckRoot.fetchReply(session.sid)
 
+    // What you typed belongs to the session, not to this box: it is still there after the
+    // popup closed, or the card was built anew.
+    readonly property string sid: session.sid
+    onSidChanged: {
+        sending = false
+        sendError = ""
+        prompt.text = deckRoot.drafts[sid] || ""
+    }
+
     function send() {
-        const text = prompt.text.trim()
+        const text = prompt.text.trim(), to = sid
         if (text.length === 0 || sending || asking || exited) return
         sending = true
         sendError = ""
-        deckRoot.send(session.sid, text, (code, out, err) => {
+        const root = deckRoot
+        root.send(to, text, (code, out, err) => {
+            if (code === 0 && (root.drafts[to] || "").trim() === text) delete root.drafts[to]
+            // Gone, or showing another session by now.
+            if (!detail || detail.sid !== to) return
             detail.sending = false
             if (code === 0) {
                 prompt.text = ""
@@ -75,6 +89,7 @@ ColumnLayout {
             delegate: PlasmaComponents3.Label {
                 required property string modelData
                 text: "◐ " + modelData
+                textFormat: Text.PlainText
                 color: detail.deckRoot.statusColor("background", true)
                 font.family: "monospace"
                 font.pointSize: Kirigami.Theme.smallFont.pointSize
@@ -105,7 +120,7 @@ ColumnLayout {
                 id: replyText
                 width: replyScroll.availableWidth
                 rightPadding: Kirigami.Units.smallSpacing
-                text: detail.reply
+                text: Logic.safeMarkdown(detail.reply)
                 textFormat: TextEdit.MarkdownText
                 wrapMode: TextEdit.Wrap
                 readOnly: true
@@ -114,7 +129,19 @@ ColumnLayout {
                 selectionColor: Kirigami.Theme.highlightColor
                 selectedTextColor: Kirigami.Theme.highlightedTextColor
                 font: Kirigami.Theme.defaultFont
-                onLinkActivated: link => Qt.openUrlExternally(link)
+                onLinkActivated: link => { if (Logic.isWebLink(link)) Qt.openUrlExternally(link) }
+                // Where a link goes, before you click it.
+                PlasmaComponents3.ToolTip.visible: hoveredLink.length > 0
+                PlasmaComponents3.ToolTip.text: Logic.isWebLink(hoveredLink) ? hoveredLink : i18n("Not a web address: %1", hoveredLink)
+                Keys.onPressed: event => {
+                    if (!event.matches(StandardKey.Copy) || selectedText.length === 0) return
+                    // As it was written, without what safeMarkdown put in.
+                    clip.text = Logic.copied(selectedText)
+                    clip.selectAll()
+                    clip.copy()
+                    event.accepted = true
+                }
+                TextEdit { id: clip; visible: false; textFormat: TextEdit.PlainText }
 
                 HoverHandler {
                     cursorShape: replyText.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.IBeamCursor
@@ -134,6 +161,8 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.maximumHeight: Kirigami.Units.gridUnit * 6
             enabled: !detail.asking && !detail.sending
+            Component.onCompleted: text = detail.deckRoot.drafts[detail.sid] || ""
+            onTextChanged: if (detail.sid.length > 0) detail.deckRoot.drafts[detail.sid] = text
             wrapMode: TextEdit.Wrap
             placeholderText: detail.asking ? i18n("Claude is asking you something: open the session to answer")
                 : detail.session.status === "working" ? i18n("Queue a message for #%1…", detail.session.index)
@@ -162,6 +191,7 @@ ColumnLayout {
     PlasmaComponents3.Label {
         visible: detail.sendError.length > 0
         text: "⚠ " + detail.sendError
+        textFormat: Text.PlainText
         color: Kirigami.Theme.negativeTextColor
         font: Kirigami.Theme.smallFont
         wrapMode: Text.Wrap

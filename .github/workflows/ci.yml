@@ -14,13 +14,28 @@ jobs:
       # Unit tests, plus tests/cli.rs: a real daemon (--demo, no kitty) driven through the CLI.
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
-  kitty-assets:
+  oldest-rust:
+    # What Cargo.toml and the README promise.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m py_compile src/assets/kitty/*.py
-      # The watcher, tab bar and kitten, against fake kitty objects.
-      - run: python3 -W error::ResourceWarning -m unittest discover -s tests/python -v
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Notifications go to a mock server on a private bus (the system's python3 has gi).
+      - run: sudo apt-get update && sudo apt-get install -y dbus libglib2.0-bin python3-gi shellcheck
+      - run: shellcheck packaging/install.sh
+      - run: cargo build --locked
+      - run: /usr/bin/python3 -m py_compile src/assets/kitty/*.py src/assets/voice/*.py
+      # The watcher, tab bar and kitten against fake kitty objects; and the real binary:
+      # notifications, recovery after a crash, upgrades, voice prompts.
+      - run: /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests/python -v
   widget:
     runs-on: ubuntu-latest
     steps:
@@ -30,5 +45,6 @@ jobs:
           node-version: 22
       - run: python3 -c "import json; json.load(open('plasmoid/package/metadata.json'))"
       - run: python3 -c "import xml.dom.minidom as m; m.parse('plasmoid/package/contents/config/main.xml')"
-      # The widget's logic (contents/ui/logic.js).
+      # The widget's logic (contents/ui/logic.js). Its QML needs Plasma 6, which this image
+      # doesn't have: plasmoid/tests/test_popup.py runs on a Plasma desktop.
       - run: node --test plasmoid/tests/*.test.mjs

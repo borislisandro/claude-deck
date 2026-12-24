@@ -5,6 +5,7 @@ Needs dbus-daemon, gdbus, and python3-gi; skipped without them. The binary is
 target/debug/claude-deck unless CLAUDE_DECK_BIN says otherwise (`cargo build` first).
 Run with:  python3 -m unittest discover -s tests/python
 """
+import datetime
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zoneinfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get('CLAUDE_DECK_BIN') or os.path.join(HERE, '..', '..', 'target', 'debug', 'claude-deck')
@@ -25,6 +27,8 @@ try:
 except ImportError:
     HAVE_GI = False
 HAVE_TOOLS = HAVE_GI and all(shutil.which(t) for t in ('dbus-daemon', 'gdbus')) and os.path.exists(BIN)
+# On CI everything it needs is installed: a skip there would hide that it isn't.
+HAVE_TOOLS = HAVE_TOOLS or bool(os.environ.get('CI'))
 
 
 def wait_for(pred, timeout=8.0, what='condition'):
@@ -71,6 +75,13 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     # -- plumbing ---------------------------------------------------------------
+    def kept_ids(self):
+        try:
+            with open(self.dir + '/rt/claude-deck/notifications.json') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
     def start_daemon(self):
         self.daemon = subprocess.Popen([BIN, 'daemon', '--demo'], env=self.env,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -220,6 +231,8 @@ class NotificationTests(Base):
         self.hook('a', 7, 'UserPromptSubmit', prompt='x')
         self.hook('a', 7, 'PermissionRequest', tool_name='Bash', tool_input={'command': 'ls'})
         n = wait_for(self.mine, what='the notification')[0]
+        # (The server shows it a moment before the daemon hears its id.)
+        wait_for(lambda: self.kept_ids() == [n['id']], what='the id written down')
         self.daemon.send_signal(signal.SIGKILL)
         self.daemon.wait()
         self.start_daemon()
@@ -256,6 +269,141 @@ class SlowServerTests(Base):
         time.sleep(2.0)
         shown = self.on_screen()
         self.assertEqual(len(shown), 1, f'one notification for one session, got {shown}')
+
+
+@unittest.skipUnless(HAVE_TOOLS, 'needs dbus-daemon, gdbus, python3-gi and a built binary')
+class LiveDeckTests(Base):
+    """A daemon with a deck: the `kitty` on its PATH says what a test tells it to, and a
+    `sleep` stands in for the deck's kitty process. Here, unlike in the demo, the daemon asks
+    kitty what is on screen."""
+
+    def start_daemon(self):
+        bin_dir = os.path.join(self.dir, 'bin')
+        os.makedirs(bin_dir, exist_ok=True)
+        self.ls_file = os.path.join(self.dir, 'ls.json')
+        with open(os.path.join(bin_dir, 'kitty'), 'w') as f:
+            f.write(f'#!/bin/sh\n[ "$4" = ls ] && exec cat {self.ls_file}\nexit 1\n')
+        os.chmod(os.path.join(bin_dir, 'kitty'), 0o755)
+        self.env['PATH'] = bin_dir + ':' + self.env['PATH']
+        self.env.pop('DISPLAY', None)
+        self.showing(focused=False, pane=9)
+        self.fake_kitty = subprocess.Popen(['sleep', '300'])
+        self.addCleanup(self.fake_kitty.wait)
+        self.addCleanup(self.fake_kitty.kill)
+        with open(self.log + '.daemon', 'w') as log:
+            self.daemon = subprocess.Popen([BIN, 'daemon', '--adopt-kitty', str(self.fake_kitty.pid)], env=self.env,
+                                           stdout=subprocess.DEVNULL, stderr=log)
+        sock = self.dir + '/rt/claude-deck/daemon.sock'
+        wait_for(lambda: os.path.exists(sock), what='the daemon')
+        time.sleep(0.2)
+
+    def showing(self, focused, pane):
+        """kitty: two tabs, with panes 7 and 9; `pane`'s shows, and has the keyboard if `focused`."""
+        tabs = [{'id': w, 'is_active': w == pane, 'layout': 'splits',
+                 'windows': [{'id': w, 'is_active': True, 'is_focused': focused and w == pane, 'title': 't'}]} for w in (7, 9)]
+        with open(self.ls_file + '.new', 'w') as f:
+            json.dump([{'id': 1, 'is_focused': focused, 'tabs': tabs}], f)
+        os.replace(self.ls_file + '.new', self.ls_file)
+
+    def focus(self, pane, focused):
+        self.showing(focused, pane)
+        self.call({'op': 'focus', 'kitty_window': pane, 'focused': focused})
+
+    def lock_screen(self):
+        open(self.log + '.locked', 'w').close()
+
+    def test_what_was_held_back_comes_once_you_leave_without_looking(self):
+        self.focus(9, True)
+        self.hook('a', 7, 'UserPromptSubmit', prompt='go')
+        self.hook('a', 7, 'Stop', background_tasks=[])
+        self.assertTrue(self.quiet_for(1.5, self.mine), 'you are in the deck')
+        self.focus(9, False)
+        self.assertTrue(self.quiet_for(5, self.mine), 'a glance at another window is not leaving')
+        n = wait_for(self.mine, 12, 'the notification that was held back')
+        self.assertEqual([e['summary'] for e in n], ['proj is done'])
+        self.assertTrue(self.quiet_for(4, lambda: len(self.mine()) > 1), 'once')
+
+    def test_what_you_looked_at_before_leaving_is_not_sent(self):
+        self.focus(9, True)
+        self.hook('a', 7, 'UserPromptSubmit', prompt='go')
+        self.hook('a', 7, 'Stop', background_tasks=[])
+        time.sleep(0.5)
+        self.focus(7, True)
+        self.focus(7, False)
+        self.assertTrue(self.quiet_for(14, self.mine))
+
+    def test_a_free_limit_reset_is_told_of_once_and_opens_nothing_by_itself(self):
+        # Claude Code's note about it, for tomorrow in California: found, more than 12 hours off.
+        day = datetime.datetime.now(zoneinfo.ZoneInfo('America/Los_Angeles')) + datetime.timedelta(days=1)
+        with open(self.dir + '/home/.claude.json', 'w') as f:
+            json.dump({'cachedGrowthBookFeatures': {'some_name': {
+                'note_weekly': f'You have a limit reset to use by {day:%b} {day.day}: `x`', 'only_if_unused_reset': True}}}, f)
+        opened = os.path.join(self.dir, 'opened')
+        with open(os.path.join(self.dir, 'bin', 'xdg-open'), 'w') as f:
+            f.write(f'#!/bin/sh\necho "$@" >> {opened}\n')
+        os.chmod(os.path.join(self.dir, 'bin', 'xdg-open'), 0o755)
+
+        def restart():
+            self.daemon.kill()
+            self.daemon.wait()
+            os.unlink(self.dir + '/rt/claude-deck/daemon.sock')
+            self.env['PATH'] = self.env['PATH'].split(':', 1)[1]
+            self.start_daemon()
+        told = lambda: [e for e in self.events('notify') if 'free limit reset' in e['summary']]
+        restart()
+        n = wait_for(told, 8, 'the reminder')[0]
+        self.assertIn('runs out in 1d', n['summary'])
+        self.assertTrue({'open', 'used'} <= set(n['actions']), n['actions'])
+        self.assertNotEqual(n['urgency'], 2, 'not pressing yet')
+        restart()
+        self.assertTrue(self.quiet_for(2, lambda: len(told()) > 1), 'once, whatever restarts')
+        self.assertFalse(os.path.exists(opened))
+        self.assertTrue(self.call({'op': 'watch', 'since': 0})['free_reset'])
+        self.call({'op': 'hide_free_reset'})
+        self.assertIsNone(self.call({'op': 'watch', 'since': 0})['free_reset'])
+
+    def test_a_locked_screen_shows_nobody_anything(self):
+        self.focus(9, True)
+        self.lock_screen()
+        self.hook('a', 7, 'UserPromptSubmit', prompt='go')
+        self.hook('a', 7, 'PermissionRequest', tool_name='Bash', tool_input={'command': 'ls'})
+        wait_for(self.mine, 3, 'the notification, for when you unlock')
+
+    def test_locking_the_screen_is_leaving(self):
+        self.focus(9, True)
+        self.hook('a', 7, 'UserPromptSubmit', prompt='go')
+        self.hook('a', 7, 'Stop', background_tasks=[])
+        self.assertTrue(self.quiet_for(1, self.mine))
+        self.lock_screen()
+        wait_for(self.mine, 16, 'the notification that was held back')
+
+    def test_finding_out_you_are_looking_withdraws_the_notification(self):
+        self.hook('a', 7, 'UserPromptSubmit', prompt='go')
+        self.hook('a', 7, 'PermissionRequest', tool_name='Bash', tool_input={'command': 'ls'})
+        wait_for(self.mine, what='the notification')
+        self.showing(focused=True, pane=7)   # and nobody told the daemon
+        wait_for(lambda: not self.on_screen(), 15, 'the withdrawal')
+
+    def test_a_shell_left_running_is_not_done_and_its_end_is_told_at_once(self):
+        self.hook('a', 7, 'UserPromptSubmit', prompt='serve')
+        self.hook('a', 7, 'Stop', background_tasks=[{'id': 'b', 'type': 'shell', 'status': 'running', 'command': 'npm run dev'}])
+        self.assertTrue(self.quiet_for(13, self.mine), 'still running')
+        self.hook('a', 7, 'UserPromptSubmit', prompt='<task-notification>\n<task-id>b</task-id>')
+        self.hook('a', 7, 'Stop', background_tasks=[])
+        n = wait_for(self.mine, 2, 'the notification')[0]
+        self.assertIn('serve', n['body'], 'what you asked, not what woke Claude up')
+
+    def test_the_log_says_what_was_decided_and_when(self):
+        self.focus(9, True)
+        self.hook('abcdefgh-1', 7, 'UserPromptSubmit', prompt='secret words')
+        self.hook('abcdefgh-1', 7, 'Stop', background_tasks=[])
+        def log():
+            with open(self.log + '.daemon') as f:
+                return f.read()
+
+        wait_for(lambda: 'notify abcdefgh your turn: you are in the deck' in log(), what='the decision in the log')
+        self.assertRegex(log(), r'(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} state abcdefgh working -> your turn seen=false$')
+        self.assertNotIn('secret', log())
 
 
 if __name__ == '__main__':

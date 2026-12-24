@@ -2,10 +2,12 @@
 
 Usage: mock_notifyd.py LOGFILE [NOTIFY_DELAY_SECONDS]
 Owns org.freedesktop.Notifications on the session bus and appends one JSON line to
-LOGFILE for every Notify / CloseNotification it gets. A delay makes Notify slow, to
+LOGFILE for every Notify / CloseNotification it gets. It is the screen locker too: the
+screen is locked while LOGFILE.locked exists. A delay makes Notify slow, to
 reproduce a notification being dismissed before its id has come back.
 """
 import json
+import os
 import sys
 import time
 import warnings
@@ -30,6 +32,9 @@ XML = """<node><interface name="org.freedesktop.Notifications">
 <signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
 <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
 </interface></node>"""
+
+LOCKER = """<node><interface name="org.freedesktop.ScreenSaver">
+<method name="GetActive"><arg direction="out" type="b"/></method></interface></node>"""
 
 next_id = [100]
 conn_ref = [None]
@@ -68,6 +73,17 @@ def on_bus(conn, name):
     conn.register_object('/org/freedesktop/Notifications', info.interfaces[0], on_call, None, None)
 
 
+def on_locker_call(conn, sender, path, iface, method, params, inv):
+    inv.return_value(GLib.Variant('(b)', (os.path.exists(LOG + '.locked'),)))
+
+
+def on_locker_bus(conn, name):
+    info = Gio.DBusNodeInfo.new_for_xml(LOCKER)
+    conn.register_object('/org/freedesktop/ScreenSaver', info.interfaces[0], on_locker_call, None, None)
+
+
+Gio.bus_own_name(Gio.BusType.SESSION, 'org.freedesktop.ScreenSaver', Gio.BusNameOwnerFlags.NONE,
+                 on_locker_bus, None, None)
 Gio.bus_own_name(Gio.BusType.SESSION, 'org.freedesktop.Notifications', Gio.BusNameOwnerFlags.NONE,
                  on_bus, None, None)
 log(ev='ready')

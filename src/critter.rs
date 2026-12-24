@@ -542,7 +542,7 @@ pub fn animation(mood: Mood, accent: Rgba) -> Vec<(Canvas, u32)> {
 }
 
 /// kitty's graphics commands for one image, sent in pieces of at most 4096 bytes.
-fn command(out: &mut String, keys: &str, data: &[u8]) {
+pub fn command(out: &mut String, keys: &str, data: &[u8]) {
     let b64 = base64::engine::general_purpose::STANDARD.encode(data);
     let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
     if chunks.is_empty() {
@@ -576,7 +576,7 @@ pub fn upload(id: u32, frames: &[(Canvas, u32)], cols: u16, rows: u16) -> String
 
 /// kitty's row and column marks for placeholder cells (the start of its table).
 const DIACRITICS: [char; 8] = ['\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}'];
-const PLACEHOLDER: char = '\u{10EEEE}';
+pub const PLACEHOLDER: char = '\u{10EEEE}';
 
 /// Row `row` of image `id`'s placeholder, `cols` cells wide. Its foreground color must
 /// be `id_color(id)`.

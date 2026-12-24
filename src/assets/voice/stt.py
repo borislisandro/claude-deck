@@ -35,6 +35,18 @@ def read_wav(path):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def downloaded(name):
+    """Where the model already is, so loading it asks no server; None before the download."""
+    if os.path.isdir(name):
+        return name
+    try:
+        from faster_whisper.utils import download_model
+
+        return download_model(name, local_files_only=True)
+    except Exception:
+        return None
+
+
 def load(name, device, threads):
     from faster_whisper import WhisperModel
 
@@ -62,7 +74,14 @@ def main():
 
     threads = max(1, min(8, (os.cpu_count() or 4)))
     try:
-        model, device = load(args.model, args.device, threads)
+        # Setup looks for a newer one; a prompt takes the one that is here.
+        here = None if args.warmup else downloaded(args.model)
+        try:
+            model, device = load(here or args.model, args.device, threads)
+        except Exception:
+            if here in (None, args.model):
+                raise
+            model, device = load(args.model, args.device, threads)  # a download cut short
     except Exception as e:
         say({"error": f"could not load the {args.model} model: {e}"})
         return 1

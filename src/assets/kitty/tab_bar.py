@@ -86,8 +86,9 @@ def draw_title(data: dict) -> str:
             counts[_key(s)] = counts.get(_key(s), 0) + 1
         dots = ' '.join(getattr(fmt.fg, '_' + COLORS[k]) + GLYPH[k] + str(n)
                         for k, n in sorted(counts.items(), key=lambda kv: RANK.get(kv[0], 9)))
-    name = top.get('project', title)
-    if len(sessions) > 1:
+    named = str(getattr(tab, 'name', '') or '')
+    name = named or top.get('project', title)
+    if len(sessions) > 1 and not named:
         name += f' +{len(sessions) - 1}'
     # The model, when it means something for the whole tab: one session, or all alike.
     models = {s.get('model') for s in sessions}
@@ -127,8 +128,9 @@ def _tab_sessions(tab) -> list:
 
 
 def pill(tab, index: int, name_max: int = NAME_MAX) -> list:
-    """A workspace's pill as [(text, color)]: its sessions' dots, its number and name
-    (their project when they share one, else "Session group N", as the rail says), and
+    """A workspace's pill as [(text, color)]: its sessions' dots, its number and name (the
+    one you gave it, else their project when they share one, else "Session group N", as the
+    rail says), and
     how long its most urgent session has waited."""
     if any(getattr(w, 'user_vars', {}).get('deck_dialog') for w in tab):
         return [('⏻ ', 0xe3253d), ('Close the deck?', None)]
@@ -147,7 +149,10 @@ def pill(tab, index: int, name_max: int = NAME_MAX) -> list:
     key = _key(top)
     timer = _elapsed(top.get('since', 0)) if key in ('needs_you', 'your_turn') else ''
     projects = {str(x.get('project', '')) for x in sessions}
-    if len(projects) == 1:
+    named = str(getattr(tab, 'name', '') or '')
+    if named:
+        head = [(f' {index} ', MUTED), (_cut(named, name_max), None)]
+    elif len(projects) == 1:
         # One project: the workspace is named after it, as the rail names it.
         head = [(f' {index} ', MUTED), (_cut(projects.pop(), name_max), None)]
     else:

@@ -293,6 +293,14 @@ def hot_reload(boss, path: str) -> str:
     old_timer, new_timer = old.get('_timer'), new.get('_timer')
     if isinstance(old_timer, dict) and isinstance(new_timer, dict) and old_timer.get('started') and callable(old.get('_tick')):
         new_timer['started'] = True
+    # What it was in the middle of: a "close the deck?" waiting for its answer, headers it
+    # turned on, the order of a zoomed tab's panes.
+    for name in ('_dialog', '_forced_headers', '_rail_launches', '_unzoomed', '_focus'):
+        was, now = old.get(name), new.get(name)
+        if isinstance(was, (dict, set)) and type(was) is type(now):
+            now.update(was)
+    if isinstance(new.get('_focus'), dict):
+        new['_focus']['queued'] = False
     forward_module(old, new)
     # Hooks the old watcher didn't have: into kitty's list for new panes, and each pane's.
     try:
@@ -327,6 +335,14 @@ def hot_reload(boss, path: str) -> str:
                 pass
         tm.mark_tab_bar_dirty()
     return 'ok'
+
+
+def _to_new_tab(boss, w) -> None:
+    """A pane into a tab of its own, in the window of the deck it is in: kitty by itself takes
+    the one that has (or last had) the keyboard."""
+    here = getattr(w, 'os_window_id', None)
+    kw = {'target_os_window_id': here} if here else {}
+    boss._move_window_to(window=w, target_tab_id='new', **kw)
 
 
 def _select(boss, w) -> None:
@@ -696,7 +712,7 @@ def handle_result(args: list[str], answer, target_window_id: int, boss):
                 keep = next(iter(_content(tab)), None)
             for w in list(tab):
                 if w is not keep and w.id in ids:
-                    boss._move_window_to(window=w, target_tab_id='new')
+                    _to_new_tab(boss, w)
         current.make_active()
         return 'ok'
 
@@ -712,7 +728,7 @@ def handle_result(args: list[str], answer, target_window_id: int, boss):
             rail = _rail_group(src) if src is not None else None
             groups = [g for g in src.windows.iter_all_layoutable_groups() if g.id != rail] if src is not None else []
             if len(groups) > 1:
-                boss._move_window_to(window=w, target_tab_id='new')
+                _to_new_tab(boss, w)
             return 'ok'
         dest = win(rest[1])
         side = rest[2] if len(rest) > 2 else 'right'
@@ -790,6 +806,17 @@ def handle_result(args: list[str], answer, target_window_id: int, boss):
                 tabs.append(entry)
         return json.dumps(tabs)
 
+    if cmd == 'rename':
+        # rename tab <tab id> | window <window id> <name, as JSON>: name a workspace. No
+        # name: it is called after its sessions again.
+        kind, i, name = rest[0], int(rest[1]), json.loads(rest[2])
+        w = win(i) if kind == 'window' else None
+        tab = next((t for t in boss.all_tabs if t.id == i), None) if kind == 'tab' else w.tabref() if w is not None else None
+        if tab is None:
+            return 'missing'
+        tab.set_title(name)
+        return 'ok'
+
     if cmd == 'untile-tab':
         # Spread one tab's panes into tabs of their own (the first pane keeps the tab).
         tab = next((t for t in boss.all_tabs if t.id == int(rest[0])), None)
@@ -800,13 +827,13 @@ def handle_result(args: list[str], answer, target_window_id: int, boss):
         for g in groups[1:]:
             w = boss.window_id_map.get(g.main_window_id)
             if w is not None:
-                boss._move_window_to(window=w, target_tab_id='new')
+                _to_new_tab(boss, w)
         return 'ok'
 
     if cmd == 'close':
-        # close <window> <idle|working|ask|ask-working> [name]
-        # idle: close now. working: ask, Claude is busy. ask / ask-working: always ask
-        # (the F7 key), Enter closes and Esc keeps the pane.
+        # close <window> <idle|working|waiting|ask|ask-working|ask-waiting> [name]
+        # idle: close now. working, waiting: ask, Claude is busy, or has asked you something.
+        # ask…: always ask (the F7 key), Enter closes and Esc keeps the pane.
         w = win(rest[0])
         if w is None:
             return 'missing'
@@ -824,7 +851,11 @@ def handle_result(args: list[str], answer, target_window_id: int, boss):
                 boss.mark_window_for_close(x)
 
         what = f'session {name}' if name else 'this pane'
-        if mode in ('working', 'ask-working'):
+        # The question lies over the pane: show it, in whatever workspace it is.
+        _select(boss, w)
+        if mode in ('waiting', 'ask-waiting'):
+            msg = f'Claude is waiting for your answer in {what}.\nClose it anyway?'
+        elif mode in ('working', 'ask-working'):
             msg = f'Claude is still working in {what}.\nClose it anyway?'
         else:
             msg = f'Close {what}?'

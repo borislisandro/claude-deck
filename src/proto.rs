@@ -54,9 +54,25 @@ pub struct TabInfo {
     pub windows: Vec<u64>,
     #[serde(default)]
     pub rails: Vec<u64>,
+    /// The name you gave it (kitty's tab title); empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// Zoomed (F8): one pane shown full size, its rail and the others hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zoomed: bool,
+    /// The panes showing the project picker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pickers: Vec<u64>,
+}
+
+/// The longest name a workspace takes, in characters.
+pub const WORKSPACE_NAME_MAX: usize = 60;
+
+/// A workspace's name as it is kept: one line, no control characters, not too long.
+pub fn workspace_name(name: &str) -> String {
+    let words: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let name: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(WORKSPACE_NAME_MAX).collect();
+    name.trim_end().to_string()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -64,8 +80,36 @@ pub struct TabInfo {
 pub enum Request {
     // Reports from the pieces running inside kitty.
     /// `claude_pid`: the claude process the hook ran under (absent from older hooks).
-    Hook { sid: String, kitty_window: Option<u64>, payload: Value, #[serde(default)] claude_pid: Option<u32> },
-    Register { sid: String, kitty_window: Option<u64>, cwd: String },
+    /// `moved`: the conversation runs in Claude's background service, whose `sid` may be
+    /// another pane's.
+    Hook {
+        sid: String,
+        kitty_window: Option<u64>,
+        payload: Value,
+        #[serde(default)]
+        claude_pid: Option<u32>,
+        #[serde(default)]
+        moved: bool,
+    },
+    /// `interrupt_hook`: this Claude tells us about an Esc itself. `resume`: the conversation
+    /// it goes back to. `fresh`: a new one, whatever the pane was on before. `args`: what this
+    /// session's Claude is started with besides the config's (a voice session's model).
+    Register {
+        sid: String,
+        kitty_window: Option<u64>,
+        cwd: String,
+        #[serde(default)]
+        interrupt_hook: bool,
+        #[serde(default)]
+        resume: Option<String>,
+        #[serde(default)]
+        fresh: bool,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// kitty is about to close, because you said so in its dialog: the whole deck, or
+    /// (`whole` false) one of its windows.
+    Leaving { #[serde(default)] whole: bool },
     Exited { sid: String, code: Option<i32> },
     Focus { kitty_window: u64, focused: bool },
     Closed { kitty_window: u64 },
@@ -82,7 +126,8 @@ pub enum Request {
         titles: std::collections::BTreeMap<String, String>,
     },
     /// The `rate_limits` of a session's status line (from `claude-deck statusline`).
-    Usage { limits: Value },
+    /// Answers with what the daemon knows of all of them; `sid`: whose report it is.
+    Usage { limits: Value, #[serde(default)] sid: Option<String> },
 
     // Queries.
     State,
@@ -104,6 +149,9 @@ pub enum Request {
         pick: bool,
         #[serde(default)]
         near_last: bool,
+        /// A cloud session brought here (`claude --teleport`) instead of a new one.
+        #[serde(default)]
+        cloud: bool,
     },
     /// Move keyboard focus to the rail of the tab you're in.
     RailFocus,
@@ -135,6 +183,11 @@ pub enum Request {
     },
     /// Move the workspace you're in out into a window of its own (another monitor).
     PopOut,
+    /// Name a workspace (`tab`: its kitty tab); an empty name gives it back the one it gets
+    /// by itself.
+    RenameWorkspace { tab: u64, name: String },
+    /// Say no more of the free limit reset on offer: it is used, or not wanted.
+    HideFreeReset,
     /// Go to workspace N (1-based): the session there you were last in, else its first pane.
     GotoWorkspace { n: u32 },
     Activate { sid: String, raise: bool },
@@ -200,6 +253,7 @@ pub enum Request {
 }
 
 pub fn connect(timeout: Duration) -> Result<UnixStream> {
+    paths::check_owned()?;
     let sock = paths::daemon_socket();
     let stream = UnixStream::connect(&sock).with_context(|| format!("claude-deck is not running ({})", sock.display()))?;
     stream.set_read_timeout(Some(timeout))?;
@@ -253,7 +307,7 @@ mod tests {
         match parse(msg) {
             Request::Order { tabs, titles, .. } => {
                 assert_eq!(titles.get("3").map(String::as_str), Some("Fix the login"));
-                assert_eq!(tabs[0], TabInfo { id: 7, windows: vec![3], rails: vec![9], zoomed: false });
+                assert_eq!(tabs[0], TabInfo { id: 7, windows: vec![3], rails: vec![9], ..Default::default() });
                 assert_eq!(tabs[1].rails, Vec::<u64>::new());
             }
             other => panic!("{other:?}"),
@@ -261,10 +315,17 @@ mod tests {
     }
 
     #[test]
+    fn a_workspaces_name_is_one_short_line() {
+        assert_eq!(workspace_name("  Symlink \t&\nHunter "), "Symlink & Hunter");
+        assert_eq!(workspace_name(" \u{1b} "), "");
+        assert_eq!(workspace_name(&"é".repeat(200)).chars().count(), WORKSPACE_NAME_MAX);
+    }
+
+    #[test]
     fn requests_round_trip() {
         let reqs = [
             Request::Watch { since: 42 },
-            Request::New { cwd: Some("/p".into()), placement: Placement::Hsplit, pick: true, near_last: false },
+            Request::New { cwd: Some("/p".into()), placement: Placement::Hsplit, pick: true, near_last: false, cloud: false },
             Request::RailFocus,
             Request::RailCompact,
             Request::RailWidth { width: Some(40), delta: None, reset: false },
@@ -272,6 +333,8 @@ mod tests {
             Request::MoveTo { sid: None, window: Some(4), workspace: 2 },
             Request::PopOut,
             Request::GotoWorkspace { n: 1 },
+            Request::RenameWorkspace { tab: 3, name: "Games".into() },
+            Request::HideFreeReset,
             Request::Place { sid: "s".into(), next_to: Some(9), side: Some(Side::Top) },
             Request::Close { sid: "s".into(), force: true },
             Request::Peek { sid: "s".into(), uuid: None },

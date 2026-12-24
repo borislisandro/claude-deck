@@ -132,8 +132,9 @@ Item {
 
     HoverHandler { id: hover }
     PlasmaComponents3.ToolTip.visible: hover.hovered && meter.known
-    PlasmaComponents3.ToolTip.text: meter.known
-        ? i18n("%1 limit: %2% used · resets %3", meter.info.label, 100 - meter.info.left,
+    PlasmaComponents3.ToolTip.text: !meter.known ? ""
+        : meter.info.resetsIn <= 0
+        ? i18n("%1 limit: it has reset, and the next window starts with your next message. Use from your phone or the web shows after Claude's next reply here.", meter.info.label)
+        : i18n("%1 limit: %2% used · resets %3", meter.info.label, 100 - meter.info.left,
             Qt.formatDateTime(new Date(meter.now + meter.info.resetsIn), meter.info.resetsIn > 86400000 ? "ddd hh:mm" : "hh:mm"))
-        : ""
 }

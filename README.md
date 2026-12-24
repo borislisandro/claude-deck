@@ -28,8 +28,9 @@ Plasma panel** with a pixel critter per session, so you always know who needs yo
 
 <p align="center"><img src="docs/moods.svg" alt="The four moods: a running critter for working, a thinking one with a thought bubble when Claude needs you, a sleeping one when it's your turn, and a grey one when Claude exited"></p>
 
-It reads Claude Code's own hooks (no screen scraping), never touches your `~/.claude/settings.json`,
-and has no network code of its own.
+It reads Claude Code's own hooks (and looks at a pane only for what an older Claude has no hook for),
+never touches your `~/.claude/settings.json`, and has no network code of its own. Text from Claude is
+shown as text: nothing in it is loaded from the web.
 
 ## What it's good for
 
@@ -55,7 +56,8 @@ deck, fix the flaky test…"). Whatever you were watching pauses while you talk 
 
 **And:** one "while you were away" summary after a game or fullscreen video · **Meta+Shift+C**
 jumps to whoever waited longest · quit at night and restore every conversation tomorrow ·
-optional pings to your phone through KDE Connect.
+[continue a session on your phone](#phone), or bring one from it here · optional pings to your
+phone through KDE Connect.
 
 ## Does it run on my system?
 
@@ -72,8 +74,8 @@ don't.
 | **Arch Linux**, EndeavourOS, Manjaro, CachyOS (KDE) | ✅ Supported | Rolling, always on current Plasma 6. |
 | **openSUSE** Tumbleweed / Slowroll (KDE) | ✅ Supported | |
 | **KDE neon** | ✅ Supported | Ubuntu base with current Plasma 6. Use rustup for Rust. |
-| **Kubuntu** 24.10 or newer | ✅ Supported | Use rustup: the packaged Rust may be older than 1.85. |
-| **Debian 13** "trixie" (KDE) | ✅ Supported | Ships Plasma 6.3. |
+| **Kubuntu** 24.10 or newer | ✅ Supported | Use rustup: the packaged Rust may be older than 1.89. |
+| **Debian 13** "trixie" (KDE) | ✅ Supported | Ships Plasma 6.3. Use rustup: its packaged Rust (1.85) is too old. |
 | Fedora Kinoite, Bazzite, Aurora and other atomic KDE spins | ⚠️ Should work | Everything installs in your home folder. Build inside a toolbox or distrobox, and get kitty by layering it or with kitty's own installer. |
 | NixOS with Plasma 6 | ⚠️ Should work | Not tested. The installer writes to `~/.local` and needs `kitty`, `cargo`, `gdbus` and `kpackagetool6` on PATH. |
 | Plasma 5: Kubuntu/Ubuntu 24.04 LTS and older, Debian 12, openSUSE Leap 15 | ❌ Not supported | The panel widget needs Plasma 6. |
@@ -82,7 +84,7 @@ don't.
 
 **You need:** KDE Plasma 6 · [kitty](https://sw.kovidgoyal.net/kitty/) · a recent
 [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) (`claude` on your PATH, in
-`~/.local/bin` or in `~/.claude/local`) · Rust 1.85+ · `gdbus` (GLib) · `kpackagetool6` (comes with
+`~/.local/bin` or in `~/.claude/local`) · Rust 1.89+ · `gdbus` (GLib) · `kpackagetool6` (comes with
 Plasma). Optional: `pw-play` for sounds, `kdeconnect-cli` for phone pings.
 
 </details>
@@ -123,7 +125,8 @@ and sign in once by running `claude`.
 - Builds the binary into `~/.local/bin` (make sure it's on your PATH; `doctor` warns you if not).
 - Installs the panel widget, the icon and a launcher ("Claude Deck", with jump lists for *New
   Session*, *Restore* and *Quit*).
-- Registers the global shortcuts **Meta+C**, **Meta+Shift+C** and **Meta+Space**.
+- Registers the global shortcuts **Meta+C**, **Meta+Shift+C** and **Meta+Space**. One you changed in
+  System Settings stays as you set it.
 - Starts claude-deck in the background, now and at every login (`~/.config/autostart`), without
   opening the deck. `--no-autostart` skips that; `claude-deck autostart on|off` changes it later.
 - With `--add-to-panel`, places the island on your top panel (left of your first system monitor
@@ -133,14 +136,18 @@ and sign in once by running `claude`.
 **Updating:** `git pull && packaging/install.sh`. The installer runs `claude-deck upgrade`, which
 hands the running deck over to the new binary and loads the new kitty side (keys, rail, header,
 pane headers) into the deck's running kitty: nothing restarts, and whatever runs in your panes
-keeps running.
+keeps running. The panel is another matter: it shows the old widget until you log out and in (or run
+`systemctl --user restart plasma-plasmashell`); the installer says so when the widget changed.
 
 **Uninstalling:** remove the widget from your panel first (or Plasma shows a placeholder where it
-was), then run `packaging/install.sh --uninstall`. Your saved workspace in
-`~/.local/state/claude-deck` is kept.
+was), then run `packaging/install.sh --uninstall` from a terminal outside the deck. It closes the
+deck, every session in it included, so it asks first if the deck is open. Your saved workspaces
+(`~/.local/state/claude-deck`), your settings (`~/.config/claude-deck`) and the speech model
+(`~/.cache/huggingface`) are kept; delete them yourself if you like.
 
-**Try it first:** `claude-deck daemon --demo`, run while the deck is closed, cycles fake sessions
-through every state on your panel, with no kitty and no Claude involved. Ctrl+C stops it.
+**Try it first:** `claude-deck stop`, then `claude-deck daemon --demo`, cycles fake sessions
+through every state on your panel, with no kitty and no Claude involved. Ctrl+C stops it;
+`claude-deck start` goes back to the real one. (`stop` closes an open deck.)
 
 </details>
 
@@ -166,7 +173,7 @@ through every state on your panel, with no kitty and no Claude involved. Ctrl+C 
 | **Working** (green) | runs, kicking up dust | breathes | Claude is thinking or running tools. Nothing to do. |
 | **Needs you** (yellow) | hand on chin, thought bubble | pings: dims as a quick ripple leaves it | A permission prompt, a question (`AskUserQuestion`), a plan to approve, or an MCP server asking something. |
 | **Your turn** (red) | asleep, Z's floating up | slow ripple until you've looked | The turn is over and Claude waits for your next prompt. Once you've looked, the light dims and stops rippling. |
-| **In background** (purple) | awake, glancing around | breathes slowly | The turn is over, but Claude left a build, a server or an agent running and comes back by itself when it finishes. No notification; the session opened up lists what's running. |
+| **In background** (purple) | awake, glancing around | breathes slowly | The turn is over, but Claude left a build, a server or an agent running and comes back by itself when it finishes. It isn't finished, so you hear nothing yet, for as long as that takes; the session opened up lists what's running. |
 | **Exited** (grey) | grey, eyes shut | hollow ring | Claude quit or crashed. The pane stays open with a menu. |
 
 The critter in the popup's header belongs to no session: it sums up the whole deck. It waves
@@ -207,6 +214,9 @@ background, **grey** nothing going on (seen, or exited). Nothing is said twice:
 - A workspace whose sessions share a project is named after it, and each card says what that
   conversation is about (its title, as Claude names it).
 - A workspace mixing projects is a *Session group N*, and each card names its project.
+- **Double-click** a workspace's name to give it your own: type it and press Enter (Esc cancels,
+  an empty name goes back to the automatic one). The header bar, the command palette and the
+  island's popup call it that too, and it comes back with the workspace when you restore it.
 
 Your usage limits sit at the top of the rail, worded as the panel's popup words them: how much of
 each is **left**, and when it resets (↻). Green while half or more is left, yellow under half, red
@@ -242,13 +252,20 @@ A zoomed workspace (F8) shows one pane, without its rail: that pane's header say
 
 - **Click** a session to go to it, or a workspace's top edge to go to its first session. One
   click does it, even while you're in a session. The wheel scrolls.
-- **Drag** a session to move it. Onto a workspace (its top edge or bottom), it joins it; onto the
-  **new workspace** zone that shows up at the bottom, it gets one of its own. Onto another
-  session's card, you pick how it tiles, as with the popup's drop map: the card's first line is
-  that pane's **◀ left** and **right ▶**, its second line **▲ above** and **below ▼**. The
-  footer says where it will land, and Esc cancels.
+- **Drag** a session to move it. The workspace it is over opens into a map of its panes, in their
+  own proportions and as they will be once the session has left its place, as in the popup. Point
+  at a side of a pane: the half it would take lights up. Drop it there, or on the **new
+  workspace** zone at the bottom for one of its own: its box opens at the end of the list, as it
+  will be. The footer says where it will land, and Esc cancels.
+- **It moves like the popup**, on the same curve and at the same speed: boxes unroll, the list
+  glides, colors fade, the lit half slides from pane to pane, and the session's critter hangs
+  under the pointer. The last two move by the pixel (with `"critters": false`, by the
+  character); text can only move a line at a time. Plasma's animation speed counts here too.
+- The **last line** reminds you of a limit reset you have to use before it runs out, and of the
+  weekly limit resetting within a day (see *Usage limits*).
 - **Ctrl+Shift+E** moves into the rail and back out. In it, **j/k** or the arrows move,
-  **Enter** goes, **1–9** jump to a session, **n** starts one (picker), **x** closes the selected
+  **Enter** goes, **1–9** jump to a session, **n** starts one (picker), **r** renames the
+  workspace, **x** closes the selected
   one (asking first if Claude is busy), **m** then a digit moves it to that workspace (0: one of
   its own), and **Esc** takes you back.
 - Each session has the island's **pixel critter** beside it, doing what the session does: it
@@ -265,6 +282,8 @@ A zoomed workspace (F8) shows one pane, without its rail: that pane's header say
   keeps it that way across restarts, as it keeps a width you set.
 - **F4, F5, F6** on the rail act on the session you were last in: F5 splits beside *it*, in its
   folder. The rail itself is never split, zoomed or closed by the session keys.
+- A workspace without a session says what it holds: *picking a project…* or *shell*.
+- A long list follows you to the workspace you go to; the wheel looks elsewhere.
 - The deck keeps it in place, like a window manager would: a new workspace gets its rail, a
   rail that was closed or crashed comes back, one that drifted goes back to the left edge at its
   width, and a workspace left with only its rail closes. F8 (zoom) hides it until you zoom out.
@@ -295,8 +314,9 @@ session away.
 <details>
 <summary><b>The island and its popup</b></summary>
 
-The island is a Plasma 6 widget (`com.borislisandro.claudedeck`). It only takes space while the
-deck runs; otherwise it is zero pixels wide.
+The island is a Plasma 6 widget (`com.borislisandro.claudedeck`). While the deck is closed it is one
+sleeping critter, or nothing at all if you turn that off in its settings. On a vertical panel it is
+a column, without the wait times.
 
 | On the island | Does |
 |---|---|
@@ -318,14 +338,17 @@ Everything starts folded, and the popup is exactly as tall as what it shows:
 - Its arrow opens it up: Claude's latest message in full, and a box to prompt that session from
   the popup. Enter sends, Shift+Enter is a new line, and while Claude works the message is queued.
   The box is off while Claude is asking you something, since typing would answer that.
-- Close buttons ask inline ("Close?") when Claude is busy, and the popup stays open, so you can
-  close several in a row.
+- Close buttons ask inline ("Close?") when Claude is busy or has work running in the background, and
+  the popup stays open, so you can close several in a row.
+- **Tab** and **Enter** work too, **Esc** closes it, and what you typed for a session is still there
+  when you open the popup again.
+- When something you asked for can't be done, the popup says why.
 
 **Attention:** while anything waits unseen, the widget reports *needs attention* to Plasma, so
 the pill gets a colored border and a slow glow.
 
 **Motion** follows Plasma's animation speed (System Settings → General Behavior). Set it to
-instant and nothing in the widget moves: the critters hold their pose and the lights sit still,
+instant and nothing in the widget or the rail moves (a rail reads it when it starts): the critters hold their pose and the lights sit still,
 still colored by state. Nothing animates while it's off screen either, such as a closed popup.
 
 **Raising the deck** goes through a short-lived KWin script, so it works from the panel, from a
@@ -349,7 +372,7 @@ the moment you stop talking (`voice.keep_loaded`, about half a gigabyte of memor
    the middle as you speak, so you can see it hears you. Anything playing (YouTube, Spotify,
    anything with media controls) pauses.
 2. Pause for a little over a second when you're done, or press **Meta+Space** again to send at
-   once. The ✕ drops it.
+   once. The ✕ drops it, until the session is starting: then it only hides the card.
 3. Whisper turns it into text on your machine (`small.en` takes about a second on a CPU), and a
    new session starts on it, in its own tab, with the voice model: Sonnet unless you pick
    another under **Voice model** in the widget's settings, or with `claude-deck voice model opus`.
@@ -360,7 +383,8 @@ the moment you stop talking (`voice.keep_loaded`, about half a gigabyte of memor
 **Where it goes:** name a project and the session starts there: "in claude deck, …", "on my
 website, …". Names come from the picker's list (your Claude projects and `project_roots`), and
 Whisper is told them, so it spells them right. A short name like `api` or `docs` needs a
-pointer ("in api", "the docs project"), so "update the docs" stays a plain request. Name
+pointer ("in api", "the docs project"), so "update the docs" stays a plain request. If you name
+two, the one you point at wins ("in api, copy the retry logic from claude deck"). Name
 nothing and it starts in `voice.default_dir` (your home folder).
 
 **Setting it up:** `packaging/install.sh --voice` or `claude-deck voice setup` makes a private
@@ -376,6 +400,22 @@ still starts on the first click or Meta+Space, only a little slower.
 
 </details>
 
+<details id="phone">
+<summary><b>Phone and cloud sessions</b></summary>
+
+Claude keeps three kinds of conversations, and each moves differently:
+
+| You have | To continue it on the other side |
+|---|---|
+| **A session in the deck**, and want it on your phone | **F1**, *Continue … on your phone* (it sends `/remote-control`; `claude-deck send <sid> /remote-control` does the same). It then shows up in the Claude app under *Code*. It keeps running here, so leave the computer on and the deck open. `"remote_control": true` in the config does this for every session. |
+| **A cloud session**, started in the app's *Code* tab or on claude.ai/code | In the picker (**F4**), *Bring a cloud session here*, then its project: Claude lists your cloud sessions and continues the one you choose. The folder must be a clone of the same repository (not a fork), with your changes committed or stashed, and the session's branch pushed. |
+| **A normal chat** in the app or on claude.ai | There is no way to open one in Claude Code. Copy what matters into a new session. |
+
+These are Claude Code's own features (Remote Control and `--teleport`): they need a claude.ai login,
+and what your plan includes decides whether you have them.
+
+</details>
+
 <details>
 <summary><b>Notifications: what you get and what you don't</b></summary>
 
@@ -388,6 +428,8 @@ The deck tries to tell you what you need to know once, and then leave you alone.
 | A turn **ends on an error** | *"api stopped on an error"* with the error. |
 | Claude **dies while busy or waiting on you**, and you weren't looking | *"api: Claude exited unexpectedly"*. Closing a pane or quitting the deck doesn't count. |
 | A session has been **blocked on you** for `remind_after_min` | One reminder. Finished sessions get none: they lose nothing by waiting. |
+| You leave the deck **without having looked** at a session that finished or asked while you were in it | Its notification, 10 seconds after you left. |
+| The deck's **window crashed** (kitty died, or was killed) | *"The deck closed unexpectedly"*, and a click brings its conversations back. |
 | You come back from a **fullscreen app** | One summary of what began waiting meanwhile. Not for what has been red since this morning, and not when the deck itself was the fullscreen window. |
 | A **usage limit** you had nearly used resets | One notification (see *Usage limits*). |
 
@@ -395,17 +437,21 @@ The deck tries to tell you what you need to know once, and then leave you alone.
 bright *"bi-di-dip?"* that climbs and is left hanging. A session that finishes plays a warm
 *"ta-da-dum"* that comes down and settles. They're short and soft, and different enough to tell
 apart without looking. They play even while you're in the deck, for a session in another tab,
-but not while Plasma's *Do Not Disturb* is on, which holds the notifications back too. Turn them off with `"sounds": false`, or use your own files (`sound_needs_you`, `sound_your_turn`).
+but not while Plasma's *Do Not Disturb* is on. That holds the "done" notifications back too; a
+"needs you" still shows, silently, because Plasma lets critical ones through (System Settings →
+Notifications). Turn them off with `"sounds": false`, or use your own files (`sound_needs_you`, `sound_your_turn`).
 
 What you *don't* get:
 
 - **Anything for a session you have on screen.** Its pane is in the tab that's showing (beside
-  the one you type in counts; under a zoomed one doesn't), and the deck window is in front of
+  the one you type in counts; under a zoomed one doesn't), the screen isn't locked, and the deck window is in front of
   you: it has the keyboard, or it's on this desktop, not minimized and not mostly covered (KWin
   tells). No notification, no sound, no reminder: you can see it already.
 - **Notifications while you're in the deck** (its window has focus): the rail and the island
-  already show it, and the pane is right there. Hovering the island doesn't count as being in the
-  deck.
+  already show it, and the pane is right there. If you leave without looking at it, you get it after
+  all. Hovering the island doesn't count as being in the deck.
+- **"Done" while something it started still runs.** A session with a shell or an agent running in the
+  background is not finished: it stays purple, and tells you when Claude is really done.
 - **Stacks.** A session has one notification slot, so a new state replaces the old one, and a
   summary replaces the previous summary. Two sessions with the same project name are told apart
   by branch (`api (feat/x)`).
@@ -425,13 +471,30 @@ leaves your "needs you" yellow until you've answered it.
 
 Claude Code tells only its status line how full your 5-hour and weekly limits are and when they
 reset (Pro, Max and Ultra plans). Deck sessions therefore run with `claude-deck statusline` as
-their status line: it hands the numbers to the daemon, and shows `5h 23% (2h 10m) · 7d 41% (3d 2h)`
+their status line: it hands the numbers to the daemon, and shows what is left, `5h 77% left (2h 10m) · 7d 59% left (3d 2h)`,
 under the prompt. The island's popup shows what is left of each, right under its title, with
 when it resets. The island shows them too, without opening anything: the divider beside the
 chevron turns into two thin bars, 5-hour then weekly, filled with what is left and colored like
 the popup's meters (green, yellow under half, red under a fifth). Hover the chevron for the figures. When a window's reset time passes, the daemon tells you, with a notification, a
 sound, and a phone ping if you enabled those. The daemon keeps its own clock, so it tells you even
-after every session is closed.
+after every session is closed. From then on the meter shows 100% left, with no reset time: the next
+window starts with your next message.
+
+**A free limit reset.** Now and then Claude gives you one to use before a date. While you have
+one, the rail's last line says so: `↻ free limit reset · 14h 20m left`. Click it for the page where you use it
+(claude.ai, Settings > Usage), or its ✕ to hide it for good. Claude doesn't report whether you
+have used it: the line goes when the deck sees your weekly limit fill up early, when you hide it,
+or when the reset runs out. The date comes from a note Claude Code keeps in its `.claude.json`,
+which isn't a documented interface: if that changes, there is just no reminder.
+
+You're also notified: when there is one, then with 12 hours, 3 hours, 1 hour, 15 minutes and 5
+minutes left, with a button for the page and one to say you have used it. The deck never uses it
+for you: that can't be undone, and only claude.ai can do it (Claude Code's own `/limit-reset` may
+be for another kind of reset). `"notify_usage_reset": false` turns this off with the other usage
+notifications.
+
+The numbers come with Claude's answers in deck sessions. What you use on your phone, on claude.ai
+or in another terminal shows up with the next answer here, not before.
 
 - If `~/.claude/settings.json` has a status line of your own, it stays the one that is shown
   (the deck only listens in). A status line set in a *project's* settings is replaced in deck sessions.
@@ -463,7 +526,7 @@ after every session is closed.
 | deck | Alt+Shift+1 … Alt+Shift+9 | move the pane you're in to workspace N |
 | deck | **Alt+Up / Alt+Down**, Ctrl+PgUp / Ctrl+PgDn | previous / next workspace (up and down the rail) |
 | deck | Ctrl+Shift+PgUp / PgDn | move the tab left / right (the island follows) |
-| deck | **F1**, Ctrl+Shift+O | command palette: every session, workspace and deck action; type to narrow it |
+| deck | **F1**, Ctrl+Shift+O | command palette: every session and workspace, and what you can do with them; type to narrow it |
 | deck | **Ctrl+Shift+E** | into the session rail and back out (see *The rail*) |
 | deck | Ctrl+Shift+B | narrow / widen the rails |
 | deck | Alt+Left / Alt+Right, Alt+h/j/k/l | move between panes |
@@ -489,10 +552,12 @@ claude-deck ls                 # sessions and their states
 claude-deck doctor             # check kitty, claude, the config, the daemon, the widget
 claude-deck doctor --kitty     # also try layouts, rails and moving panes in a throwaway, minimized kitty
 claude-deck new ~/code/api --placement vsplit  # tab | vsplit | hsplit | window; --pick for the picker
+claude-deck new ~/code/api --cloud             # pick a cloud session and continue it here
 claude-deck next-waiting --raise
 claude-deck tail <sid> --lines 20              # the last lines of a session's pane
 claude-deck reply <sid>                        # Claude's latest message in a session
 claude-deck send <sid> run the tests           # type a prompt into a session and submit it
+claude-deck send <sid> /remote-control         # continue that session on your phone
 claude-deck place <sid> --next-to <kitty window> --side left   # no --next-to: its own tab
 claude-deck panes              # every tab's panes and where they sit, as JSON
 claude-deck layout grid        # lay out this workspace: columns | rows | grid | main | next | equalize
@@ -519,7 +584,8 @@ claude-deck voice model [NAME] # show or set the voice model: sonnet, opus, haik
 
 `claude-deck --help` lists everything else (activate, goto, peek, ack, tile, untile, close,
 close-tab, interrupt, digest…). `watch` and `ls` make it easy to script around the
-deck, for example to feed your own status bar.
+deck, for example to feed your own status bar. A command that can't do what you asked says why and
+exits with 1.
 
 </details>
 
@@ -531,6 +597,7 @@ deck, for example to feed your own status bar.
 | Setting | Default |
 |---|---|
 | Hovering a session on the island shows its pane | on |
+| Stay on the panel while the deck is closed (a sleeping critter) | on |
 | After a fullscreen app closes, open the popup if sessions are waiting | on |
 | Show how long a session has waited | on |
 | Animate the critters | on |
@@ -543,8 +610,9 @@ deck, for example to feed your own status bar.
 | Path to the `claude-deck` binary | `~/.local/bin/claude-deck` |
 
 **The daemon:** `~/.config/claude-deck/config.json`. Every key is optional; the daemon reads it
-again whenever it changes. `claude-deck doctor` tells you if the file doesn't parse; the deck then uses the
-defaults and says so in its log.
+again whenever it changes. `claude-deck doctor` tells you if the file doesn't parse; the deck then keeps
+the settings it had (or, just started, uses the defaults) and says so in its log. These are the
+defaults:
 
 ```json
 {
@@ -558,8 +626,9 @@ defaults and says so in its log.
   "usage_reset_min_percent": 80,
   "sound_usage_reset": "/usr/share/sounds/freedesktop/stereo/service-login.oga",
   "color_tabs": true,
-  "claude_args": ["--model", "opus"],
-  "project_roots": ["~/code"],
+  "claude_args": [],
+  "remote_control": false,
+  "project_roots": [],
   "keep_running": true,
   "rail": { "enabled": true, "width": 28, "critters": true },
   "voice": {
@@ -588,12 +657,13 @@ defaults and says so in its log.
 | `sounds`, `sound_needs_you`, `sound_your_turn` | A sound (through `pw-play`) when a session needs you and when it finishes, unless it's on screen (see *Notifications*). `"deck:question"` and `"deck:done"` are the deck's own; any other value is a sound file. |
 | `notify_usage_reset`, `usage_reset_min_percent`, `sound_usage_reset` | Say so when your 5-hour or weekly usage limit resets, but only if that window was at least this full (percent) when it did. Uses `notify`, plays the sound when `sounds` is on, and pings your phone when `kdeconnect_after_min` is set. See *Usage limits*. |
 | `color_tabs` | Tint the kitty tab of a session waiting on you. |
-| `claude_args` | Extra arguments for every `claude` the deck starts. |
-| `project_roots` | Folders whose subfolders the picker lists, beside the projects you have used Claude in (none by default). |
+| `claude_args` | Extra arguments for every `claude` the deck starts, such as `["--model", "opus"]`. |
+| `remote_control` | Start every session with Remote Control on, so each can be continued on your phone. See *Phone and cloud sessions*. |
+| `project_roots` | Folders (`["~/code"]`) whose subfolders the picker lists, beside the projects you have used Claude in (none by default). |
 | `keep_running` | Stay in the background when the deck closes, so the island and Meta+Space are ready (off: the daemon exits with the deck). |
 | `rail.enabled`, `rail.width` | The session rail down the left of every workspace, and its width in columns (at least 8). Off, the deck is plain kitty tabs and splits. Takes effect at the deck's next change of state. A width you set by dragging the rail's edge or with `rail-width` wins over `rail.width` until `rail-width reset`. |
 | `voice.model`, `voice.claude_args` | The model voice sessions use (`""`: the deck's default; also set from the widget's settings or `claude-deck voice model`) and extra `claude` arguments for them, such as `["--permission-mode", "acceptEdits"]`. |
-| `voice.default_dir` | Where a voice session starts when you don't name a project. |
+| `voice.default_dir` | Where a voice session starts when you don't name a project (your home folder if it doesn't exist). |
 | `voice.open_deck` | Bring the deck to the front when a voice session starts (off: it starts in the background). |
 | `voice.stt_model`, `voice.language`, `voice.stt_device` | The Whisper model (`tiny.en` … `medium.en`, or `small`, `large-v3` for other languages), what you speak (`"auto"` to detect), and `cpu`, `cuda` or `auto`. Run `claude-deck voice setup` again after changing the model. |
 | `voice.keep_loaded` | The daemon keeps the Whisper model loaded between prompts (about 0.5 GB for `small.en` on the CPU; with `cuda`, graphics memory). Off, each prompt loads it while you talk. |
@@ -614,14 +684,15 @@ hook settings, `gdbus`, the widget and your PATH, and tells you what's missing.
 
 | Symptom | Try |
 |---|---|
-| The island isn't on the panel | Add it via *Add Widgets → Claude Deck*, or run `packaging/install.sh --add-to-panel`. If "Keep a sleeping critter on the panel" is off in its settings, it only shows while the deck is open. |
+| The island isn't on the panel | Add it via *Add Widgets → Claude Deck*, or run `packaging/install.sh --add-to-panel`. If "Stay on the panel while the deck is closed" is off in its settings, it only shows while the deck is open. |
 | The critter on the panel is grey | claude-deck isn't running in the background: `claude-deck start` now, `claude-deck autostart on` for every login. |
 | Meta+C does nothing | Run `packaging/install.sh` again (it registers the shortcuts), or set them in *System Settings → Shortcuts → Claude Deck*. |
 | A session stays green after it finished | Was it started outside the deck? Only deck panes report hooks. Check `~/.local/state/claude-deck/daemon.log`. |
 | Panel shows nothing but the deck runs | The widget can't find the binary: set its path in the widget's settings. |
-| Notifications appear late | Plasma holds them in fullscreen; you'll get the "While you were away" summary when you leave it. |
+| Notifications appear late | A session with a shell or an agent still running isn't done: its critter is purple until it is. Plasma also holds notifications in fullscreen; you'll get the "While you were away" summary when you leave it. `~/.local/state/claude-deck/daemon.log` says, to the millisecond, when each session changed state and why a notification was sent or not. |
 | You edited the deck's kitty config and it was reset | It's generated; put your changes in `~/.config/claude-deck/kitty.conf`. |
 | Something looks stuck | `claude-deck upgrade` restarts the daemon without closing anything. |
+| The deck's window vanished | kitty crashed or was killed, and what ran in its panes went with it. Its notification, or Ctrl+Shift+R in the next deck, brings the conversations back. `~/.local/state/claude-deck/kitty.log` has kitty's last words. Run what must survive that in `tmux`. |
 
 </details>
 
@@ -661,7 +732,8 @@ widget both draw from that state.
 - **`claude-deck hook`** reads the event, keeps only what the deck shows (tool inputs can be
   megabytes), and hands it to the daemon over a `0600` unix socket in `$XDG_RUNTIME_DIR`. It
   prints nothing, because some hooks' output reaches Claude's context. It always exits 0 and gives
-  up after 200 ms. It waits for the daemon to apply the event before exiting, so events arrive in
+  up after 200 ms (under a second while an `upgrade` swaps the daemon, so a turn that ends just then
+  isn't lost). It waits for the daemon to apply the event before exiting, so events arrive in
   the order Claude fired them.
 - **The daemon** (`src/daemon.rs`) owns the session store and the deck's kitty process. It starts
   at login without a deck (`claude-deck start`), opens kitty when asked (a click, Meta+C, a voice
@@ -680,7 +752,7 @@ widget both draw from that state.
       Working --> YourTurn: Stop · StopFailure · Esc (interrupt)
       Working --> Background: Stop, with work left running
       Background --> Working: Claude picks up (any hook, or its spinner)
-      Background --> YourTurn: work done, Claude idle for 30 s
+      Background --> YourTurn: work done, Claude idle for 10 s
       YourTurn --> Exited: SessionEnd · process exit
       Working --> Exited: process exit
       Exited --> YourTurn: resume or new, from the pane's menu
@@ -689,16 +761,17 @@ widget both draw from that state.
   Whether you've *seen* a waiting state is tracked separately: it counts as seen if that pane had
   keyboard focus when the state arrived, or once you focus it, click it, or mark it seen.
   Hovering (peeking) doesn't count.
-- **Background work is read from the process tree.** Each hook reports the `claude` process it
-  runs under. When a turn ends, the daemon lists that process's Bash tool shells (Claude Code
-  runs each command in a `bash -c` wrapper of its own; a foreground one is gone by `Stop`) and
-  the subagents started but not stopped (`SubagentStart` / `SubagentStop`). Anything left means
-  purple instead of red. While purple, it looks again every 2 s. Once everything has finished,
-  Claude wakes up by itself, and that wake-up fires no hook until it uses a tool or stops, so
-  the daemon watches the pane for Claude's spinner. If Claude stays idle for 30 s, the session
-  turns red and you get the usual notification. A command that never ends (a dev server, a
+- **Background work is what Claude says is running.** Its `Stop` hook lists the shells, agents and
+  other tasks a turn leaves behind (`background_tasks`). Anything left means purple instead of red.
+  The daemon then follows the shells in the process tree of the `claude` process (each hook reports
+  it; Claude Code runs each command in a `bash -c` wrapper of its own), also when that is Claude's
+  background service, and the agents by their hooks, looking every 2 s. An older Claude doesn't list
+  them: there the process tree and `SubagentStart` / `SubagentStop` alone decide. Once everything
+  has finished, Claude wakes up by itself (a `UserPromptSubmit` hook says so). If it stays idle for
+  10 s, the session turns red and you get the usual notification. A command that never ends (a dev server, a
   watcher) keeps the session purple, and its row says what is running.
-- **Esc has no hook.** Claude fires nothing when you interrupt it, so the deck notices on its own:
+- **Esc** has a hook (`Interrupt`) since Claude Code 2.1.335. An older one fires nothing when you
+  interrupt it, so the deck notices on its own:
   from a `[Request interrupted by user]` record in the transcript, or from Claude's
   "esc to interrupt" footer disappearing for two looks in a row. The second signal also catches
   cancelling before Claude replied. The footer check only trusts the footer's absence once it has
@@ -735,15 +808,22 @@ widget both draw from that state.
 
 | Path | What |
 |---|---|
-| `$XDG_RUNTIME_DIR/claude-deck/` | `daemon.sock`, `daemon.lock`, `kitty.sock`, the hooks' `settings.json`, `state.json` (0700) |
+| `$XDG_RUNTIME_DIR/claude-deck/` | `daemon.sock`, `daemon.lock`, `kitty.sock`, the hooks' `settings.json`, `state.json`, and `sessions.json`: the sessions as they are now, for a daemon that takes over (0700) |
 | `~/.local/share/claude-deck/kitty/` | the deck's kitty config, watcher, tab bar and kitten, rewritten from the binary at every start |
-| `~/.local/state/claude-deck/` | `workspace.json` (the saved workspace) and `daemon.log` |
+| `~/.local/state/claude-deck/` | `workspace.json` (the saved workspace), `workspace-history.json` (the ones before), `usage.json`, `daemon.log` and `kitty.log` |
 | `~/.config/claude-deck/` | your `config.json` and deck-only `kitty.conf` |
 
 **Robustness**
 
 - One daemon per user: a lock file makes a second one (say, Meta+C pressed twice) back off.
-- The workspace and state files are written atomically.
+- The workspace and state files are written atomically. One that can't be read is put aside as
+  `.bad`, never written over.
+- **If the daemon dies, the deck doesn't.** kitty runs in a systemd scope of its own, and the next
+  daemon (Meta+C starts one) takes the open deck over with every session's state: never a second
+  deck over the first.
+- **If kitty dies,** its panes die with it; nothing can prevent that. The workspace saved until then
+  is kept and offered back.
+- Restoring skips a session whose folder is gone, and says so; it stays in the history.
 - `upgrade` swaps the daemon under a running deck and keeps the island's order; with the deck
   closed, the new daemon simply takes over the waiting. It finds the daemon and kitty by who
   listens on their sockets, so another deck (a test one, `doctor --kitty`'s) is never touched.
@@ -770,9 +850,10 @@ widget both draw from that state.
 ```sh
 cargo test                                      # unit tests, plus tests/cli.rs (below)
 cargo clippy --all-targets -- -D warnings
-python3 -m unittest discover -s tests/python    # the Python that runs inside kitty
+python3 -m unittest discover -s tests/python    # the Python inside kitty, and the binary end to end
+python3 -m unittest plasmoid/tests/test_popup.py  # the popup and the island, offscreen (needs PySide6)
 node --test plasmoid/tests/*.test.mjs           # the widget's logic
-claude-deck daemon --demo                       # fake sessions cycling through every state, no kitty
+claude-deck stop; claude-deck daemon --demo     # fake sessions cycling through every state, no kitty
 kpackagetool6 -t Plasma/Applet -u plasmoid/package && systemctl --user restart plasma-plasmashell
 python3 docs/make-art.py                        # redraw the README's pictures from the sprites
 ```

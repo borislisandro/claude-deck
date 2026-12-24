@@ -116,6 +116,61 @@ fn write_config_for(dir: &Path, version: Option<(u32, u32)>) -> Result<()> {
     Ok(())
 }
 
+/// `systemd-run …` in front of a command that must live in a unit of its own. Started from the
+/// login entry, the daemon, the speech model and kitty would otherwise share one, and systemd
+/// ends all of it when one of them runs out of memory. Empty where systemd can't do that.
+pub fn own_scope() -> Vec<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WORKS: AtomicBool = AtomicBool::new(false);
+    let scope: Vec<String> = [
+        "systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--description=Claude Deck",
+        // Ends with the desktop session, as the login entry's unit does.
+        "-p", "PartOf=graphical-session.target", "-p", "OOMPolicy=continue", "-p", "TimeoutStopSec=10",
+    ]
+    .map(String::from)
+    .to_vec();
+    let user_manager = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).join("systemd/private").exists());
+    if !user_manager {
+        return vec![];
+    }
+    if !WORKS.load(Ordering::Relaxed) {
+        let Ok(mut child) = std::process::Command::new(&scope[0])
+            .args(&scope[1..])
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return vec![];
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        let worked = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        if !worked {
+            return vec![];
+        }
+        WORKS.store(true, Ordering::Relaxed);
+    }
+    scope
+}
+
+/// What kitty prints goes to a log of its own, started over when it has grown.
+fn kitty_log() -> Stdio {
+    let path = paths::kitty_log();
+    crate::logline::rotate(&path);
+    std::fs::OpenOptions::new().create(true).append(true).open(path).map_or_else(|_| Stdio::null(), Stdio::from)
+}
+
 /// Start the deck's kitty with its first pane running `cmd`.
 /// `minimized`: start out of the way (a voice prompt shouldn't cover your video).
 pub fn spawn(cwd: &Path, cmd: &[String], minimized: bool) -> Result<Child> {
@@ -123,8 +178,11 @@ pub fn spawn(cwd: &Path, cmd: &[String], minimized: bool) -> Result<Child> {
     let sock = paths::kitty_socket();
     let _ = std::fs::remove_file(&sock);
     let dir = paths::kitty_config_dir();
-    let mut c = Command::new("kitty");
-    c.arg("--class")
+    let mut line = own_scope();
+    line.push("kitty".into());
+    let mut c = Command::new(&line[0]);
+    c.args(&line[1..])
+        .arg("--class")
         .arg(APP_ID)
         .arg("--listen-on")
         .arg(format!("unix:{}", sock.display()))
@@ -138,7 +196,7 @@ pub fn spawn(cwd: &Path, cmd: &[String], minimized: bool) -> Result<Child> {
         .env("KITTY_CONFIG_DIRECTORY", &dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(kitty_log())
         .kill_on_drop(false);
     for v in crate::run_session::PARENT_SESSION_VARS {
         c.env_remove(v);
@@ -156,6 +214,8 @@ pub async fn rc(args: &[&str]) -> Result<String> {
         .args(args)
         .env("KITTY_CONFIG_DIRECTORY", paths::kitty_config_dir())
         .stdin(Stdio::null())
+        // A kitty that hangs must not collect a process per call.
+        .kill_on_drop(true)
         .output();
     let out = tokio::time::timeout(Duration::from_secs(5), fut).await.context("kitty @ timed out")??;
     if !out.status.success() {

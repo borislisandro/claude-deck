@@ -15,6 +15,8 @@ Rectangle {
     required property var deckRoot
     /// The popup's drag controller.
     property var dnd: null
+    /// The name you gave its workspace, if you did.
+    property string tabName: ""
 
     readonly property color tint: deckRoot.statusColor(session.status, session.seen)
     readonly property bool hot: hover.hovered
@@ -24,6 +26,22 @@ Rectangle {
     readonly property string activity: session.error ? "⚠ " + session.error
         : (session.last_action || (session.last_prompt ? "“" + session.last_prompt + "”" : ""))
 
+// By keyboard: Tab or the arrows reach it, Enter opens it, Space or Right unfolds it.
+    readonly property bool navigable: true
+    activeFocusOnTab: true
+    Accessible.role: Accessible.Button
+    Accessible.name: i18n("%1, %2", session.project, deckRoot.statusLabel(session.status))
+    Accessible.onPressAction: deckRoot.activate(session.sid)
+    Keys.onPressed: event => {
+        // Only its own: a key its prompt box has no use for comes by here too.
+        if (activeFocus && deckRoot.cardKey(event, open)) event.accepted = true
+    }
+    Connections {
+        target: card.deckRoot
+        enabled: card.activeFocus
+        function onCardChosen() { card.deckRoot.activate(card.session.sid) }
+        function onCardToggled() { card.deckRoot.toggleOpen(card.session.sid) }
+    }
     /// Being dragged elsewhere: it stays behind, faded, until the drop.
     readonly property bool lifted: !!(dnd && dnd.session && dnd.session.sid === session.sid)
 
@@ -34,8 +52,8 @@ Rectangle {
     color: hot ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.09)
         : !session.seen ? Qt.rgba(tint.r, tint.g, tint.b, 0.07)
         : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.045)
-    border.width: 1
-    border.color: !session.seen ? Qt.rgba(tint.r, tint.g, tint.b, 0.5)
+    border.width: activeFocus ? 2 : 1
+    border.color: activeFocus ? Kirigami.Theme.highlightColor : !session.seen ? Qt.rgba(tint.r, tint.g, tint.b, 0.5)
         : hot ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.3)
         : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.07)
     Behavior on color { Tint { quick: true } }
@@ -86,12 +104,16 @@ Rectangle {
                 waited: card.deckRoot.now - card.session.since
             }
             PlasmaComponents3.Label {
-                text: card.session.tab_index ? i18n("Tab %1", card.session.tab_index) : card.session.index
+                text: card.tabName || (card.session.tab_index ? i18n("Tab %1", card.session.tab_index) : card.session.index)
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                Layout.maximumWidth: card.width / 3
                 opacity: 0.5
                 font.weight: Font.DemiBold
             }
             PlasmaComponents3.Label {
                 text: card.session.project
+                textFormat: Text.PlainText
                 font.bold: true
                 elide: Text.ElideRight
                 Layout.fillWidth: true
@@ -109,8 +131,9 @@ Rectangle {
             ConfirmButton {
                 tip: i18n("Close this session")
                 needsConfirm: card.busy
+                subject: card.session.sid
                 opacity: card.hot || armed ? 1 : 0.35
-                onConfirmed: card.deckRoot.closeSession(card.session.sid)
+                onConfirmed: card.deckRoot.closeSession(card.session.sid, card.busy)
             }
             FoldButton {
                 open: card.open
@@ -128,6 +151,7 @@ Rectangle {
 
             PlasmaComponents3.Label {
                 text: card.activity
+                textFormat: Text.PlainText
                 color: card.session.error ? card.tint : Kirigami.Theme.textColor
                 opacity: card.session.error ? 1 : 0.75
                 elide: Text.ElideRight

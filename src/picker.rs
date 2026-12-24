@@ -37,6 +37,8 @@ enum Entry {
     History(usize),
     Project { path: String, name: String, recent: bool },
     Typed(String),
+    /// Bring a cloud session here: asks for the project next.
+    Cloud,
 }
 
 impl Entry {
@@ -47,12 +49,52 @@ impl Entry {
             Entry::History(_) => "recent workspaces history".into(),
             Entry::Project { path, .. } => path.clone(),
             Entry::Typed(p) => p.clone(),
+            Entry::Cloud => "bring a cloud session here (teleport, claude.ai, phone)".into(),
         }
     }
 }
 
+/// The rows for `query`, best first (with none: all of them, as they are). A folder named what
+/// you typed comes before a workspace that merely has it in.
+fn matching(all: &[Entry], query: &str) -> Vec<Entry> {
+    let mut shown: Vec<(i64, usize, &Entry)> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let score = match e {
+                Entry::Project { path, .. } | Entry::Here(path) => fuzzy(query, &short(path)),
+                other => fuzzy_line(query, &other.key()),
+            };
+            score.map(|s| (s, i, e))
+        })
+        .collect();
+    if !query.is_empty() {
+        shown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
+    shown.into_iter().map(|(_, _, e)| e.clone()).collect()
+}
+
+/// The row to start on: the folder the picker was opened from, so that Enter keeps it.
+fn start_row(entries: &[Entry]) -> usize {
+    entries.iter().position(|e| matches!(e, Entry::Here(_))).unwrap_or(0)
+}
+
 /// Subsequence fuzzy match; higher is better, None if not all chars appear in order.
 pub fn fuzzy(query: &str, text: &str) -> Option<i64> {
+    let score = fuzzy_line(query, text)?;
+    // Best of all in the folder's own name.
+    let (q, text) = (query.to_lowercase(), text.to_lowercase());
+    let last = text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    Some(match last.find(&q) {
+        _ if q.is_empty() => score,
+        Some(0) => score + 200,
+        Some(_) => score + 100,
+        None => score,
+    })
+}
+
+/// The same for a line of text that is no path.
+fn fuzzy_line(query: &str, text: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
     }
@@ -72,22 +114,17 @@ pub fn fuzzy(query: &str, text: &str) -> Option<i64> {
         prev = Some(found);
         ti = found + 1;
     }
-    // A plain substring beats a scattered match, most of all in the folder name.
-    let q = query.to_lowercase();
-    let text_lower = text.to_lowercase();
-    let last = text_lower.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    if last.contains(&q) {
-        score += if last.starts_with(&q) { 300 } else { 200 };
-    } else if text_lower.contains(&q) {
+    // A plain substring beats a scattered match.
+    if text.to_lowercase().contains(&query.to_lowercase()) {
         score += 100;
     }
     Some(score)
 }
 
 /// Claude's own project-folder naming: every non-alphanumeric char becomes '-'.
-fn claude_project_dir(home: &Path, path: &str) -> PathBuf {
+fn claude_project_dir(claude_dir: &Path, path: &str) -> PathBuf {
     let enc: String = path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    home.join(".claude/projects").join(enc)
+    claude_dir.join("projects").join(enc)
 }
 
 fn mtime(p: &Path) -> SystemTime {
@@ -97,14 +134,16 @@ fn mtime(p: &Path) -> SystemTime {
 /// Projects Claude has been used in (most recent first), then the folders under
 /// the configured project roots.
 pub fn projects(cfg: &Config) -> Vec<(String, bool)> {
-    projects_in(&paths::home(), cfg)
+    let (claude_dir, claude_json) = paths::claude_files();
+    projects_in(&paths::home(), &claude_dir, &claude_json, cfg)
 }
 
-/// `projects` for a given home folder. Each entry: (path, used with Claude recently).
-pub fn projects_in(home_dir: &Path, cfg: &Config) -> Vec<(String, bool)> {
+/// `projects` for a given home folder and Claude's files. Each entry: (path, used with
+/// Claude recently).
+pub fn projects_in(home_dir: &Path, claude_dir: &Path, claude_json: &Path, cfg: &Config) -> Vec<(String, bool)> {
     let home = home_dir.display().to_string();
     let mut recent: Vec<(String, SystemTime)> = vec![];
-    if let Ok(text) = std::fs::read_to_string(home_dir.join(".claude.json")) {
+    if let Ok(text) = std::fs::read_to_string(claude_json) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             if let Some(map) = v.get("projects").and_then(Value::as_object) {
                 for path in map.keys() {
@@ -112,7 +151,7 @@ pub fn projects_in(home_dir: &Path, cfg: &Config) -> Vec<(String, bool)> {
                     if path == "/" || !p.is_dir() || path.contains("/.claude/") {
                         continue;
                     }
-                    let dir = claude_project_dir(home_dir, path);
+                    let dir = claude_project_dir(claude_dir, path);
                     let t = if dir.exists() { mtime(&dir) } else { SystemTime::UNIX_EPOCH };
                     recent.push((path.clone(), t));
                 }
@@ -179,10 +218,24 @@ pub enum Picked {
     Project(String),
     /// A closed workspace, by its place in the history.
     Restore(usize),
+    /// A cloud session, into this project's folder.
+    Cloud(String),
     Cancel,
 }
 
-pub fn pick() -> Result<Picked> {
+/// What the list shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Show {
+    Main,
+    /// Every closed workspace kept.
+    History,
+    /// The projects, for a cloud session.
+    Cloud,
+}
+
+/// `notice`: something to say above the list (why the last choice came to nothing). `cloud`:
+/// start with the projects a cloud session can be brought into.
+pub fn pick(mut notice: Option<String>, cloud: bool) -> Result<Picked> {
     let cfg = Config::load();
     let history = daemon::load_history();
     // Every closed workspace kept, for the history list.
@@ -211,29 +264,23 @@ pub fn pick() -> Result<Picked> {
         let name = crate::state::project_name(&p);
         main.push(Entry::Project { path: p, name, recent });
     }
-    // Showing the history list instead of the main one.
-    let mut in_history = false;
+    let folders: Vec<Entry> = main.iter().filter(|e| matches!(e, Entry::Here(_) | Entry::Project { .. })).cloned().collect();
+    main.push(Entry::Cloud);
+    let mut show = if cloud { Show::Cloud } else { Show::Main };
 
     let mut query = String::new();
-    let mut state = ListState::default().with_selected(Some(0));
-    let mut terminal = ratatui::init();
+    let mut state = ListState::default().with_selected(Some(start_row(if cloud { &folders } else { &main })));
+    let mut terminal = ratatui::try_init()?;
+    // So the rail says what this pane is.
+    mark_pane(PICK_VAR, "1");
     let result = loop {
-        let all = if in_history { &closed } else { &main };
-        let mut shown: Vec<(i64, usize, Entry)> = all
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                let hay = match e {
-                    Entry::Project { path, .. } | Entry::Here(path) => short(path),
-                    other => other.key(),
-                };
-                fuzzy(&query, &hay).map(|s| (s, i, e.clone()))
-            })
-            .collect();
-        if !query.is_empty() {
-            shown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        }
-        let mut entries: Vec<Entry> = shown.into_iter().map(|(_, _, e)| e).collect();
+        let in_history = show == Show::History;
+        let all = match show {
+            Show::Main => &main,
+            Show::History => &closed,
+            Show::Cloud => &folders,
+        };
+        let mut entries = matching(all, &query);
         let typed = expand_tilde(query.trim());
         if !in_history && (query.starts_with('/') || query.starts_with('~')) && Path::new(&typed).is_dir() {
             entries.insert(0, Entry::Typed(typed));
@@ -247,17 +294,20 @@ pub fn pick() -> Result<Picked> {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Line::from(vec![Span::styled(" ✻ claude-deck ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(if in_history { "· recent workspaces " } else { "· new session " }, Style::default().fg(MUTED))]));
+                .title(Line::from(vec![Span::styled(" ✻ claude-deck ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(match show { Show::Main => "· new session ", Show::History => "· recent workspaces ", Show::Cloud => "· cloud session: into which project? " }, Style::default().fg(MUTED))]));
             let inner = block.inner(area);
             f.render_widget(block, area);
             let [search, list, help] = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
             f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" ❯ ", Style::default().fg(ACCENT)),
-                    Span::raw(query.clone()),
-                    Span::styled("▏", Style::default().fg(ACCENT)),
-                    if query.is_empty() { Span::styled("type to filter, or a path like ~/code/thing", Style::default().fg(MUTED)) } else { Span::raw("") },
-                ])),
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(" ❯ ", Style::default().fg(ACCENT)),
+                        Span::raw(query.clone()),
+                        Span::styled("▏", Style::default().fg(ACCENT)),
+                        if query.is_empty() { Span::styled("type to filter, or a path like ~/code/thing", Style::default().fg(MUTED)) } else { Span::raw("") },
+                    ]),
+                    Line::styled(notice.as_ref().map(|n| format!(" ! {n}")).unwrap_or_default(), Style::default().fg(YELLOW)),
+                ]),
                 search,
             );
             let items: Vec<ListItem> = entries
@@ -265,7 +315,7 @@ pub fn pick() -> Result<Picked> {
                 .map(|e| match e {
                     Entry::Here(p) => ListItem::new(Line::from(vec![
                         Span::styled(" ↳ ", Style::default().fg(GREEN)),
-                        Span::styled(format!("{:<28}", crate::state::project_name(p)), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(crate::rail::pad(&crate::state::project_name(p), 28), Style::default().add_modifier(Modifier::BOLD)),
                         Span::styled(format!("{}  ", short(p)), Style::default().fg(MUTED)),
                         Span::styled("same folder", Style::default().fg(GREEN)),
                     ])),
@@ -286,12 +336,17 @@ pub fn pick() -> Result<Picked> {
                     ])),
                     Entry::Project { path, name, recent } => ListItem::new(Line::from(vec![
                         Span::styled(if *recent { " ● " } else { "   " }, Style::default().fg(ACCENT)),
-                        Span::styled(format!("{name:<28}"), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(crate::rail::pad(name, 28), Style::default().add_modifier(Modifier::BOLD)),
                         Span::styled(short(path), Style::default().fg(MUTED)),
                     ])),
                     Entry::Typed(p) => ListItem::new(Line::from(vec![
                         Span::styled(" ＋ ", Style::default().fg(GREEN)),
                         Span::raw(format!("Open {}", short(p))),
+                    ])),
+                    Entry::Cloud => ListItem::new(Line::from(vec![
+                        Span::styled(" ☁ ", Style::default().fg(YELLOW)),
+                        Span::styled("Bring a cloud session here", Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled("  one started on your phone or claude.ai/code  →", Style::default().fg(MUTED)),
                     ])),
                 })
                 .collect();
@@ -309,11 +364,11 @@ pub fn pick() -> Result<Picked> {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(" enter", Style::default().fg(ACCENT)),
-                    Span::styled(if in_history { " restore  " } else { " start  " }, Style::default().fg(MUTED)),
+                    Span::styled(match show { Show::Main => " start  ", Show::History => " restore  ", Show::Cloud => " choose there  " }, Style::default().fg(MUTED)),
                     Span::styled("↑↓", Style::default().fg(ACCENT)),
                     Span::styled(" move  ", Style::default().fg(MUTED)),
                     Span::styled("esc", Style::default().fg(ACCENT)),
-                    Span::styled(if in_history { " back" } else { " cancel" }, Style::default().fg(MUTED)),
+                    Span::styled(if show == Show::Main { " cancel" } else { " back" }, Style::default().fg(MUTED)),
                 ])),
                 help,
             );
@@ -323,28 +378,32 @@ pub fn pick() -> Result<Picked> {
         if k.kind != KeyEventKind::Press {
             continue;
         }
+        notice = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
-            // Out of the history list, back to the main one.
-            KeyCode::Esc | KeyCode::Left if in_history => {
-                in_history = false;
+            // Out of the other lists, back to the main one, on the row that led there.
+            KeyCode::Esc | KeyCode::Left if show != Show::Main => {
+                let from = |e: &Entry| if in_history { matches!(e, Entry::History(_)) } else { matches!(e, Entry::Cloud) };
+                state.select(main.iter().position(from));
+                show = Show::Main;
                 query.clear();
-                state.select(Some(1));
             }
             KeyCode::Esc => break Picked::Cancel,
-            KeyCode::Right if matches!(state.selected().and_then(|i| entries.get(i)), Some(Entry::History(_))) => {
-                in_history = true;
-                query.clear();
-                state.select(Some(0));
-            }
             KeyCode::Char('c') if ctrl => break Picked::Cancel,
-            KeyCode::Enter => match state.selected().and_then(|i| entries.get(i)) {
+            KeyCode::Right if !matches!(state.selected().and_then(|i| entries.get(i)), Some(Entry::History(_) | Entry::Cloud)) => {}
+            KeyCode::Enter | KeyCode::Right => match state.selected().and_then(|i| entries.get(i)) {
                 Some(Entry::Restore { index, .. }) => break Picked::Restore(*index),
                 Some(Entry::History(_)) => {
-                    in_history = true;
+                    show = Show::History;
                     query.clear();
                     state.select(Some(0));
                 }
+                Some(Entry::Cloud) => {
+                    show = Show::Cloud;
+                    query.clear();
+                    state.select(Some(start_row(&folders)));
+                }
+                Some(Entry::Project { path: p, .. } | Entry::Typed(p) | Entry::Here(p)) if show == Show::Cloud => break Picked::Cloud(p.clone()),
                 Some(Entry::Project { path, .. }) => break Picked::Project(path.clone()),
                 Some(Entry::Typed(p)) | Some(Entry::Here(p)) => break Picked::Project(p.clone()),
                 None => {}
@@ -357,11 +416,11 @@ pub fn pick() -> Result<Picked> {
             KeyCode::BackTab => state.select_previous(),
             KeyCode::Backspace => {
                 query.pop();
-                state.select(Some(0));
+                state.select(Some(if query.is_empty() { start_row(all) } else { 0 }));
             }
             KeyCode::Char('u') if ctrl => {
                 query.clear();
-                state.select(Some(0));
+                state.select(Some(start_row(all)));
             }
             KeyCode::Char(c) if !ctrl => {
                 query.push(c);
@@ -371,7 +430,18 @@ pub fn pick() -> Result<Picked> {
         }
     };
     ratatui::restore();
+    mark_pane(PICK_VAR, "");
     Ok(result)
+}
+
+/// The user var of a pane that is showing the picker (watcher.py reads it).
+const PICK_VAR: &str = "deck_pick";
+
+fn mark_pane(var: &str, value: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = write!(out, "{}", set_user_var(var, value));
+    let _ = out.flush();
 }
 
 pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -410,16 +480,22 @@ const CLOSE_LIST_MAX: usize = 8;
 /// its own, filling the window, when the deck window is closed (titlebar X, Alt+F4)
 /// or kitty quits; it lists the sessions that would end. Enter or a click on
 /// "Close deck" closes, Esc keeps. The answer goes back to kitty as a user var.
-pub fn confirm_close(quit: bool) -> Result<()> {
+/// `windows`: only those kitty panes close (another window of the deck stays).
+pub fn confirm_close(quit: bool, windows: Option<Vec<u64>>) -> Result<()> {
     use ratatui::crossterm::event::{
         DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEventKind,
     };
     use ratatui::crossterm::execute;
     use ratatui::layout::Position;
 
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init()?;
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
     let result = (|| -> Result<bool> {
+        let asked = match (&windows, quit) {
+            (Some(_), _) => Closing::Window,
+            (None, true) => Closing::Quit,
+            (None, false) => Closing::Deck,
+        };
         // Which button is selected: true for "Close deck".
         let mut close = true;
         let mut buttons = (Rect::default(), Rect::default());
@@ -429,9 +505,12 @@ pub fn confirm_close(quit: bool) -> Result<()> {
             if fetched.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 state =
                     proto::call(&Request::State, Duration::from_millis(500)).unwrap_or(Value::Null);
+                if let (Some(ids), Some(all)) = (&windows, state["sessions"].as_array_mut()) {
+                    all.retain(|s| s["kitty_window"].as_u64().is_some_and(|w| ids.contains(&w)));
+                }
                 fetched = Some(std::time::Instant::now());
             }
-            terminal.draw(|f| buttons = draw_close(f, &state, quit, close))?;
+            terminal.draw(|f| buttons = draw_close(f, &state, asked, close))?;
             if !event::poll(Duration::from_millis(250))? {
                 continue;
             }
@@ -501,8 +580,17 @@ fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// What the dialog asks about.
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    Deck,
+    Quit,
+    /// One window of the deck, with another staying open.
+    Window,
+}
+
 /// The dialog's text above its buttons: what closes, and what that ends.
-fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
+fn close_body(state: &Value, asked: Closing) -> Vec<Line<'static>> {
     let bright = Style::default()
         .fg(Color::Rgb(0xf4, 0xee, 0xef))
         .add_modifier(Modifier::BOLD);
@@ -514,10 +602,10 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                if quit {
-                    "Quit Claude Deck?"
-                } else {
-                    "Close Claude Deck?"
+                match asked {
+                    Closing::Quit => "Quit Claude Deck?",
+                    Closing::Deck => "Close Claude Deck?",
+                    Closing::Window => "Close this window of the deck?",
                 },
                 bright,
             ),
@@ -526,7 +614,7 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
     ];
     let Some(sessions) = state["sessions"].as_array() else {
         lines.push(Line::styled(
-            "Every pane in the deck closes with it.",
+            if asked == Closing::Window { "Every pane in it closes with it." } else { "Every pane in the deck closes with it." },
             muted,
         ));
         return lines;
@@ -547,12 +635,12 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
         ),
         bright,
     )];
-    if busy > 0 {
-        let verb = if busy == 1 { "is" } else { "are" };
-        head.push(Span::styled(
-            format!("  {busy} {verb} still working."),
-            Style::default().fg(YELLOW),
-        ));
+    let asking = sessions.iter().filter(|s| s["status"].as_str() == Some("needs_you")).count();
+    for (n, what) in [(busy, "still working"), (asking, "waiting for your answer")] {
+        if n > 0 {
+            let verb = if n == 1 { "is" } else { "are" };
+            head.push(Span::styled(format!("  {n} {verb} {what}."), Style::default().fg(YELLOW)));
+        }
     }
     lines.push(Line::from(head));
     lines.push(Line::default());
@@ -568,10 +656,7 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
             ("working" | "your_turn", _) => "●",
             _ => "◌",
         };
-        let mut project: String = s["project"].as_str().unwrap_or("").to_string();
-        if project.chars().count() > 22 {
-            project = project.chars().take(21).collect::<String>() + "…";
-        }
+        let project = crate::rail::pad(&crate::rail::fit(s["project"].as_str().unwrap_or(""), 22), 23);
         lines.push(Line::from(vec![
             Span::styled(format!(" {glyph} "), Style::default().fg(color)),
             Span::styled(
@@ -585,7 +670,7 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
                 muted,
             ),
             Span::styled(
-                format!("{project:<23}"),
+                project,
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -612,7 +697,7 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
     }
     lines.push(Line::default());
     lines.push(Line::styled(
-        "Your workspace is saved. In the next deck,",
+        if asked == Closing::Window { "The deck's other window stays open. In it," } else { "Your workspace is saved. In the next deck," },
         muted,
     ));
     lines.push(Line::from(vec![
@@ -626,10 +711,10 @@ fn close_body(state: &Value, quit: bool) -> Vec<Line<'static>> {
 }
 
 /// Draw the dialog; returns where its two buttons are ("Close deck", "Keep working").
-fn draw_close(f: &mut ratatui::Frame, state: &Value, quit: bool, close: bool) -> (Rect, Rect) {
+fn draw_close(f: &mut ratatui::Frame, state: &Value, asked: Closing, close: bool) -> (Rect, Rect) {
     use ratatui::layout::Margin;
 
-    let body = close_body(state, quit);
+    let body = close_body(state, asked);
     let area = centered(f.area(), 62, body.len() as u16 + 7);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -651,7 +736,7 @@ fn draw_close(f: &mut ratatui::Frame, state: &Value, quit: bool, close: bool) ->
     .areas(inner);
     f.render_widget(Paragraph::new(body), body_area);
 
-    let (close_label, keep_label) = ("   Close deck   ", "  Keep working  ");
+    let (close_label, keep_label) = (if asked == Closing::Window { "  Close window  " } else { "   Close deck   " }, "  Keep working  ");
     let gap = 3;
     let total = (close_label.len() + gap + keep_label.len()) as u16;
     let x = buttons_area.x + buttons_area.width.saturating_sub(total) / 2;
@@ -723,9 +808,41 @@ mod tests {
         assert!(a > b);
     }
 
+    fn rows() -> Vec<Entry> {
+        let project = |p: &str| Entry::Project { path: p.into(), name: crate::state::project_name(p), recent: true };
+        vec![
+            Entry::Restore { index: 0, closed_at: 0, names: vec!["my-api".into(), "notes".into()] },
+            Entry::History(3),
+            Entry::Here("/x/code/web".into()),
+            project("/x/code/my-api"),
+            project("/x/code/notes"),
+            Entry::Cloud,
+        ]
+    }
+
+    #[test]
+    fn enter_in_a_fresh_picker_keeps_the_folder() {
+        let shown = matching(&rows(), "");
+        assert!(matches!(&shown[start_row(&shown)], Entry::Here(p) if p == "/x/code/web"));
+        // Opened from home, there is no folder to keep: the top row.
+        assert_eq!(start_row(&shown[..2]), 0);
+    }
+
+    #[test]
+    fn a_typed_project_comes_before_the_workspace_that_has_it() {
+        for (query, path) in [("api", "/x/code/my-api"), ("notes", "/x/code/notes"), ("my-api", "/x/code/my-api")] {
+            let shown = matching(&rows(), query);
+            assert!(matches!(&shown[0], Entry::Project { path: p, .. } if p == path), "{query}: {shown:?}");
+            assert!(shown.iter().any(|e| matches!(e, Entry::Restore { .. })), "still offered below");
+        }
+        assert!(matches!(matching(&rows(), "restore")[0], Entry::Restore { .. }));
+        assert!(matches!(matching(&rows(), "cloud")[0], Entry::Cloud));
+        assert!(matches!(matching(&rows(), "teleport")[0], Entry::Cloud));
+    }
+
     #[test]
     fn encodes_claude_project_dirs() {
-        assert!(claude_project_dir(Path::new("/home/u"), "/home/u/My.Proj").ends_with(".claude/projects/-home-u-My-Proj"));
+        assert!(claude_project_dir(Path::new("/home/u/.claude"), "/home/u/My.Proj").ends_with(".claude/projects/-home-u-My-Proj"));
     }
 
     #[test]
@@ -788,7 +905,7 @@ mod tests {
     fn the_close_dialog_says_what_ends() {
         let s = |i: u64, status: &str| json!({"index": i, "project": format!("p{i}"), "status": status, "seen": true, "since": 0});
         let state = json!({"now": 120_000, "sessions": [s(1, "working"), s(2, "your_turn"), s(3, "background")]});
-        let t = text(&close_body(&state, false));
+        let t = text(&close_body(&state, Closing::Deck));
         assert!(t.contains("Close Claude Deck?"));
         assert!(
             t.contains("3 sessions will end.") && t.contains("2 are still working."),
@@ -797,12 +914,16 @@ mod tests {
         assert!(
             t.contains("p1") && t.contains("p3") && t.contains("your turn") && t.contains("2m")
         );
-        assert!(t.contains("Ctrl+Shift+R"));
+        assert!(t.contains("Ctrl+Shift+R") && !t.contains("waiting for your answer"));
+        let asked = text(&close_body(&json!({"now": 0, "sessions": [s(1, "needs_you")]}), Closing::Deck));
+        assert!(asked.contains("1 is waiting for your answer."), "{asked}");
 
         let one = text(&close_body(
             &json!({"now": 0, "sessions": [s(1, "your_turn")]}),
-            true,
+            Closing::Quit,
         ));
+        let part = text(&close_body(&json!({"now": 0, "sessions": [s(1, "your_turn")]}), Closing::Window));
+        assert!(part.contains("Close this window of the deck?") && part.contains("other window stays open"), "{part}");
         assert!(
             one.contains("Quit Claude Deck?")
                 && one.contains("1 session will end.")
@@ -810,19 +931,19 @@ mod tests {
             "{one}"
         );
         assert!(
-            text(&close_body(&json!({"sessions": []}), false)).contains("No sessions are open.")
+            text(&close_body(&json!({"sessions": []}), Closing::Deck)).contains("No sessions are open.")
         );
         // No daemon to ask: still a clear question.
-        assert!(text(&close_body(&Value::Null, false)).contains("Every pane in the deck closes"));
+        assert!(text(&close_body(&Value::Null, Closing::Deck)).contains("Every pane in the deck closes"));
 
         let many: Vec<Value> = (1..=11).map(|i| s(i, "your_turn")).collect();
-        let t = text(&close_body(&json!({"now": 0, "sessions": many}), false));
+        let t = text(&close_body(&json!({"now": 0, "sessions": many}), Closing::Deck));
         assert!(
             t.contains("p8") && !t.contains("p9 ") && t.contains("+ 3 more"),
             "{t}"
         );
         let long = json!({"sessions": [{"index": 1, "project": "a-very-long-project-name-indeed", "status": "working"}]});
-        assert!(text(&close_body(&long, false)).contains("a-very-long-project-n…"));
+        assert!(text(&close_body(&long, Closing::Deck)).contains("a-very-long-project-n…"));
     }
 
     #[test]
@@ -857,10 +978,10 @@ mod tests {
         // Claude knows three folders: one with transcripts, one without, one deleted.
         let claude_json = json!({"projects": {h("code/old"): {}, h("code/fresh"): {}, h("gone"): {}, "/": {}}});
         std::fs::write(home.join(".claude.json"), claude_json.to_string()).unwrap();
-        std::fs::create_dir_all(claude_project_dir(&home, &h("code/fresh"))).unwrap();
+        std::fs::create_dir_all(claude_project_dir(&home.join(".claude"), &h("code/fresh"))).unwrap();
         let cfg = Config { project_roots: vec!["~/roots".into(), "~/missing".into(), "~/code".into()], ..Config::default() };
 
-        let got = projects_in(&home, &cfg);
+        let got = projects_in(&home, &home.join(".claude"), &home.join(".claude.json"), &cfg);
         let names: Vec<(String, bool)> = got.iter().map(|(p, r)| (p.strip_prefix(&h("")).unwrap_or(p).to_string(), *r)).collect();
         assert_eq!(names[0], ("code/fresh".to_string(), true), "used with Claude first");
         assert_eq!(names[1], ("code/old".to_string(), false));

@@ -14,8 +14,9 @@ function urgency(s) {
 
 /// Sessions grouped by deck tab, in on-screen order (the daemon sends them sorted).
 /// Each group: { key, tab, tabIndex, sessions, top (most urgent), counts, model,
-/// projects, unseen }. A session whose tab isn't known yet is a group of its own.
-function groupSessions(sessions) {
+/// projects, unseen, name (the one you gave the workspace, from `tabs`, or "") }. A
+/// session whose tab isn't known yet is a group of its own.
+function groupSessions(sessions, tabs) {
     const out = []
     const byKey = {}
     for (const s of sessions || []) {
@@ -37,6 +38,8 @@ function groupSessions(sessions) {
         g.model = models.length === 1 ? models[0] : ""
         g.projects = [...new Set(g.sessions.map(s => s.project))]
         g.unseen = g.sessions.filter(s => !s.seen).length
+        const tab = (tabs || []).find(t => t.id === g.tab)
+        g.name = tab && tab.name ? tab.name : ""
     }
     return out
 }
@@ -78,7 +81,8 @@ function span(ms) {
 /// two tell apart at a glance (short window, short bar). The level is "ok" from half left up,
 /// "half" under 50% left, "low" under 20% and "out" once nothing is left. `usage` is the
 /// daemon's { five_hour: { used, resets_at (s) }, seven_day: … }; a window whose reset
-/// time has passed is full again. Empty while no window is known at all.
+/// time has passed (or that the daemon says ended) is full again, and has no `resetsIn`:
+/// the next one starts with your next message. Empty while no window is known at all.
 function usageMeters(usage, nowMs) {
     const kinds = [["five_hour", "5-hour", 5 / 8], ["seven_day", "Weekly", 1]]
     const u = usage || {}
@@ -99,6 +103,82 @@ function usageLines(meters) {
     return (meters || []).map(m => m.label + " (" + (m.reach < 1 ? "short" : "tall") + " bar): "
         + (!m.known ? "not known yet" : (m.left <= 0 ? "used up" : m.left + "% left"))
             + (m.resetsIn > 0 ? ", resets in " + span(m.resetsIn) : ""))
+}
+
+/// Make a ListModel of { key } rows hold `keys`, in that order, touching only what differs.
+function syncKeys(model, keys) {
+    const want = [...new Set((keys || []).map(String))]
+    for (let i = model.count - 1; i >= 0; i--) if (!want.includes(model.get(i).key)) model.remove(i, 1)
+    want.forEach((key, i) => {
+        if (i < model.count && model.get(i).key === key) return
+        let at = i + 1
+        while (at < model.count && model.get(at).key !== key) at++
+        if (at < model.count) model.move(at, i, 1)
+        else model.insert(i, { key: key })
+    })
+}
+
+/// Claude's reply as Markdown that loads nothing: Qt fetches the pictures (and style
+/// sheets) a text names, from wherever it says, and what Claude writes can come from a
+/// page or a repository it read. An invisible word joiner takes the meaning out of "![" and
+/// of HTML tags; both then show as they were written.
+const JOINER = "\u2060"
+function safeMarkdown(text) {
+    return String(text || "").replace(/!(?=\[)/g, "!" + JOINER)
+        .replace(/<(?!https?:\/\/)(?=[a-z\/!?])/gi, "<" + JOINER)
+}
+/// ... and what of it to put on the clipboard.
+function copied(text) {
+    return String(text || "").split(JOINER).join("")
+}
+/// Links worth opening from a reply.
+function isWebLink(link) {
+    return /^(https?:\/\/|mailto:)/i.test(String(link))
+}
+
+/// The claude-deck binary as a shell word: the one in the settings ("~/" is your home),
+/// or where install.sh puts it.
+function binWord(path) {
+    const p = String(path || "").trim()
+    if (p.length === 0) return "\"$HOME/.local/bin/claude-deck\""
+    return p.startsWith("~/") ? "\"$HOME\"/" + shellQuote(p.slice(2)) : shellQuote(p)
+}
+
+/// Commands whose failure nobody asked about: they run by themselves, or say it elsewhere.
+function isQuiet(args) {
+    return ["watch", "voice", "reply", "panes", "peek", "unpeek", "digest", "send"].includes(String(args).split(" ")[0])
+}
+/// What a failed command said, in one line; "" for none.
+function problemOf(code, err) {
+    if (code === 0) return ""
+    if (code === 126 || code === 127) return "claude-deck could not be run: check its path in the widget's settings"
+    const lines = String(err || "").split("\n").map(l => l.trim()).filter(l => l.length > 0)
+    return (lines[0] || "That did not work").replace(/^claude-deck:\s*/, "")
+}
+
+/// Whether a fullscreen app still has you: a fullscreen window on this desktop, unless the
+/// window you went to is on the same screen (that one covers it). `tasks`: [{ deck, active,
+/// fullscreen, minimized, here, screen }].
+function inFullscreen(tasks) {
+    const active = tasks.find(t => t.active)
+    return tasks.some(t => t.fullscreen && !t.deck && !t.minimized && t.here
+        && (!active || active === t || active.screen !== t.screen))
+}
+
+// One widget per panel, and everything above runs in each: what should happen once (the
+// voice card, the digest) is left to the first of them. Shared by all: a library's state is.
+let enlisted = []
+let nextId = 0
+function enlist() {
+    nextId += 1
+    enlisted.push(nextId)
+    return nextId
+}
+function retire(id) {
+    enlisted = enlisted.filter(x => x !== id)
+}
+function isLead(id) {
+    return enlisted[0] === id
 }
 
 /// One shell word, whatever it contains.

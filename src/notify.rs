@@ -25,6 +25,18 @@ struct Slot {
 static SLOTS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 static TICKET: AtomicU64 = AtomicU64::new(1);
 const DIGEST: &str = "\0digest";
+/// What a click on "the deck crashed" sends back instead of a session's id.
+pub const RESTORE: &str = "\0restore";
+/// The same for the page where a free limit reset is used.
+pub const FREE_RESET: &str = "\0free-reset";
+/// You have used it already: no more reminders.
+pub const FREE_RESET_USED: &str = "\0free-reset-used";
+
+/// Notification servers read a body as markup: a command with `Vec<String>` in it would lose
+/// that part, and a link in Claude's text would be a link you can click.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
 
 fn slots<R>(f: impl FnOnce(&mut HashMap<String, Slot>) -> R) -> R {
     let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,7 +138,7 @@ pub fn session(s: &Session, label: &str, reminder: bool, open: UnboundedSender<S
         let c = content(&s, &label, reminder, reply.as_deref())?;
         let mut n = Notification::new();
         n.summary(&c.summary)
-            .body(&c.body)
+            .body(&escape(&c.body))
             .urgency(if c.critical { Urgency::Critical } else { Urgency::Normal })
             .timeout(Timeout::Milliseconds(if c.critical { 0 } else { 15_000 }))
             .hint(Hint::Resident(true));
@@ -145,15 +157,41 @@ pub fn crashed(s: &Session, label: &str, open: UnboundedSender<String>) {
         let what = s.last_prompt.as_deref().map(|p| format!("It was working on “{p}”.")).unwrap_or_else(|| "Open the pane to resume it.".into());
         let mut n = Notification::new();
         n.summary(&format!("{label}: Claude exited unexpectedly"))
-            .body(&format!("{how}{what}"))
+            .body(&escape(&format!("{how}{what}")))
             .urgency(Urgency::Normal)
             .timeout(Timeout::Milliseconds(15_000));
         Some((n, s.sid.clone()))
     }, open);
 }
 
-/// Common part: build the notification on its own thread, show it in the slot of
-/// `key`, and report a click on it.
+/// The deck's kitty died under its sessions. A click brings them back.
+pub fn deck_crashed(sessions: usize, open: UnboundedSender<String>) {
+    present(RESTORE.into(), move || {
+        let n_sessions = if sessions == 1 { "Its session is".to_string() } else { format!("Its {sessions} sessions are") };
+        let mut n = Notification::new();
+        n.summary("The deck closed unexpectedly")
+            .body(&format!("{n_sessions} saved: click to open the deck again and resume."))
+            .urgency(Urgency::Critical)
+            .timeout(Timeout::Milliseconds(0));
+        Some((n, RESTORE.to_string()))
+    }, open);
+}
+
+/// Something to know, with nothing to open.
+pub fn note(summary: String, body: String) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = Notification::new()
+            .appname("Claude Deck")
+            .summary(&summary)
+            .body(&escape(&body))
+            .icon("claudedeck")
+            .urgency(Urgency::Normal)
+            .hint(Hint::DesktopEntry("claude-deck".into()))
+            .timeout(Timeout::Milliseconds(15_000))
+            .show();
+    })
+}
+
 /// Start a notification in `key`'s slot: its ticket, and the id of the notification
 /// it replaces (if one is up).
 fn begin(key: &str) -> (u64, Option<u32>) {
@@ -178,6 +216,8 @@ fn claim(key: &str, ticket: u64, id: u32) -> bool {
     })
 }
 
+/// Common part: build the notification on its own thread, show it in the slot of
+/// `key`, and report a click on it.
 fn present(key: String, build: impl FnOnce() -> Option<(Notification, String)> + Send + 'static, open: UnboundedSender<String>) {
     let (ticket, prev) = begin(&key);
     std::thread::spawn(move || {
@@ -186,15 +226,35 @@ fn present(key: String, build: impl FnOnce() -> Option<(Notification, String)> +
             .icon("claudedeck")
             .hint(Hint::DesktopEntry("claude-deck".into()))
             .action("default", "Open")
-            .action("open", "Open session");
+            .action("open", if target == FREE_RESET { "Use it" } else { "Open session" });
+        if target == FREE_RESET {
+            n.action("used", "Already used");
+        }
         if let Some(id) = prev {
             n.id(id);
         }
-        let Ok(handle) = n.show() else { return };
+        // Overtaken while it was being put together: the newer one says it better.
+        if !slots(|m| m.get(&key).is_some_and(|s| s.ticket == ticket)) {
+            return;
+        }
+        // Plasma restarting, say: a moment later it takes notifications again.
+        let handle = match n.show().or_else(|_| {
+            std::thread::sleep(Duration::from_secs(2));
+            n.show()
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                log!("notify: not shown: {e}");
+                return;
+            }
+        };
         let current = claim(&key, ticket, handle.id());
         persist();
         if !current {
-            handle.close();
+            // Unless the newer one took the same place on screen: closing this closes that.
+            if slots(|m| m.get(&key).is_none_or(|s| s.id != Some(handle.id()))) {
+                handle.close();
+            }
             return;
         }
         handle.wait_for_action(|action| {
@@ -202,6 +262,8 @@ fn present(key: String, build: impl FnOnce() -> Option<(Notification, String)> +
             let still_current = slots(|m| m.get(&key).is_some_and(|s| s.ticket == ticket));
             if still_current && (action == "default" || action == "open") {
                 let _ = open.send(target);
+            } else if still_current && action == "used" {
+                let _ = open.send(FREE_RESET_USED.to_string());
             }
         });
     });
@@ -252,7 +314,7 @@ pub fn digest(waiting: &[Session], all: &[Session], open: UnboundedSender<String
         .join("\n");
     present(DIGEST.into(), move || {
         let mut n = Notification::new();
-        n.summary(&summary).body(&body).urgency(Urgency::Critical).timeout(Timeout::Milliseconds(0));
+        n.summary(&summary).body(&escape(&body)).urgency(Urgency::Critical).timeout(Timeout::Milliseconds(0));
         Some((n, first))
     }, open);
 }
@@ -275,6 +337,21 @@ pub fn usage_reset(summary: String, body: String) {
             .hint(Hint::DesktopEntry("claude-deck".into()))
             .show();
     });
+}
+
+/// You have a free limit reset to use. A click opens the page where you do; the next one
+/// takes its place. The last ones stay on screen.
+pub fn free_reset(summary: String, body: String, last: bool, open: UnboundedSender<String>) {
+    present(FREE_RESET.into(), move || {
+        let mut n = Notification::new();
+        n.summary(&summary).body(&escape(&body));
+        if last {
+            n.urgency(Urgency::Critical).timeout(Timeout::Milliseconds(0));
+        } else {
+            n.urgency(Urgency::Normal);
+        }
+        Some((n, FREE_RESET.to_string()))
+    }, open);
 }
 
 /// The same sound closer together than this is one sound: a handful of sessions
@@ -374,6 +451,11 @@ mod tests {
         assert!(!sound_due("test:a", t + Duration::from_millis(800)), "a burst is one sound");
         assert!(sound_due("test:b", t + Duration::from_millis(800)), "another sound is not held back");
         assert!(sound_due("test:a", t + Duration::from_millis(2600)));
+    }
+
+    #[test]
+    fn bodies_are_text_not_markup() {
+        assert_eq!(escape("grep \"Vec<String>\" a && b"), "grep \"Vec&lt;String&gt;\" a &amp;&amp; b");
     }
 
     #[test]

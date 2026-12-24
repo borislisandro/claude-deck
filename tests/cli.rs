@@ -359,7 +359,7 @@ fn usage_limits_flow_from_the_status_line_and_reset_quietly_when_notifications_a
 
     // Shown in Claude's status line, and known to the daemon.
     let line = statusline(&env, None, &payload);
-    assert!(line.starts_with("5h 100% (") && line.contains("7d 41% (2d 5h)"), "{line}");
+    assert!(line.starts_with("5h 0% left (") && line.contains("7d 59% left (2d 5h)"), "{line}");
     let state = env.json(&["watch", "--once"]);
     assert_eq!(state["usage"]["seven_day"]["used"], 41.2);
 
@@ -386,9 +386,17 @@ fn usage_limits_flow_from_the_status_line_and_reset_quietly_when_notifications_a
     // No limits (not a subscriber, or before the first reply): nothing printed, nothing sent.
     assert_eq!(statusline(&env, None, &serde_json::json!({"model": {}})), "");
 
-    // The 5-hour window passes: the daemon forgets it (and would have said so).
-    wait_for("the 5-hour window to be forgotten", || env.json(&["watch", "--once"])["usage"].get("five_hour").is_none());
-    assert!(env.json(&["watch", "--once"])["usage"].get("seven_day").is_some());
+    // The 5-hour window passes: all of it is there again, everywhere, with no new report.
+    wait_for("the 5-hour window to reset", || env.json(&["watch", "--once"])["usage"]["five_hour"]["ended"] == true);
+    let usage = env.json(&["watch", "--once"])["usage"].clone();
+    assert_eq!(usage["five_hour"], serde_json::json!({"used": 0, "ended": true, "reset_at": now + 1}));
+    assert_eq!(usage["seven_day"]["used"], 42.0);
+    // Claude then leaves the window out; its status line still says how things are.
+    let line = statusline(&env, None, &fuller);
+    assert!(line.starts_with("5h 100% left · 7d 58% left (2d "), "{line}");
+    // An old session repeating the old window changes nothing.
+    statusline(&env, None, &payload);
+    assert_eq!(env.json(&["watch", "--once"])["usage"], usage);
 }
 
 #[test]

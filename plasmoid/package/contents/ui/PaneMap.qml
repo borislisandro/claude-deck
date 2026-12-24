@@ -50,11 +50,14 @@ Item {
         return s ? "#" + s.index + " " + s.project : i18n("pane")
     }
 
+    // Keyed by pane: a tile being dragged stays under the pointer when kitty's answer
+    // changes the others.
     Repeater {
-        model: map.shownPanes
+        model: KeyedModel { keys: map.shownPanes.map(p => p.window) }
         delegate: Rectangle {
             id: tile
-            required property var modelData
+            required property string key
+            readonly property var modelData: map.shownPanes.find(p => String(p.window) === key) || { window: -1, x: 0, y: 0, w: 0, h: 0 }
             readonly property var session: map.sessionFor(modelData.window)
             readonly property bool isHit: !!(map.hit && map.hit.window === modelData.window)
             readonly property bool lit: map.litWindow === modelData.window || tileHover.hovered
@@ -121,6 +124,7 @@ Item {
                 PlasmaComponents3.Label {
                     Layout.fillWidth: true
                     text: map.nameOf(tile.session)
+                    textFormat: Text.PlainText
                     font.pointSize: Kirigami.Theme.smallFont.pointSize
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
@@ -133,6 +137,7 @@ Item {
                     text: !tile.session ? ""
                         : tile.session.error ? "⚠ " + tile.session.error
                         : (tile.session.last_action || tile.session.last_prompt || map.deckRoot.statusLabel(tile.session.status))
+                    textFormat: Text.PlainText
                     font: Kirigami.Theme.smallFont
                     opacity: 0.65
                     elide: Text.ElideRight
@@ -171,6 +176,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideRight
                     text: map.nameOf(map.dragged)
+                    textFormat: Text.PlainText
                     font.bold: true
                     color: Kirigami.Theme.highlightedTextColor
                 }

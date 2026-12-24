@@ -13,6 +13,9 @@ PlasmaComponents3.ToolButton {
     property bool needsConfirm: false
     property string confirmText: i18n("Close?")
     property string tip: ""
+    /// Whose button this is. The question is about that one: it lapses when this changes.
+    property string subject: ""
+    onSubjectChanged: armed = false
     property bool armed: false
 
     signal confirmed()

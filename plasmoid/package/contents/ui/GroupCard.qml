@@ -23,7 +23,8 @@ Rectangle {
     readonly property color tint: deckRoot.statusColor(lead.status, lead.seen)
     readonly property bool open: deckRoot.isOpen(group.key)
     readonly property bool anyBusy: group.counts.working + group.counts.needs_you > 0
-    readonly property bool mixedProjects: group.projects.length > 1
+    /// Each row names its project where the header doesn't.
+    readonly property bool mixedProjects: group.projects.length > 1 || group.name !== ""
     /// The tab's panes where they sit in it, and its shape (height over width).
     readonly property var panes: Logic.drawnPanes(group, deckRoot.paneTabs)
     /// kitty's splits tree for the tab, when it sent one: its dividers can be dragged.
@@ -32,6 +33,22 @@ Rectangle {
     /// The kitty window of the row under the pointer (its pane lights up on the map).
     property int rowHotWindow: -1
 
+// By keyboard: Tab or the arrows reach it, Enter opens it, Space or Right unfolds it.
+    readonly property bool navigable: true
+    activeFocusOnTab: true
+    Accessible.role: Accessible.Button
+    Accessible.name: i18n("Tab %1: %2, %3 sessions", group.tabIndex, group.name || group.projects.join(", "), group.sessions.length)
+    Accessible.onPressAction: deckRoot.toggleOpen(group.key)
+    Keys.onPressed: event => {
+        // Only its own: a key its prompt box has no use for comes by here too.
+        if (activeFocus && deckRoot.cardKey(event, open)) event.accepted = true
+    }
+    Connections {
+        target: card.deckRoot
+        enabled: card.activeFocus
+        function onCardChosen() { card.deckRoot.toggleOpen(card.group.key) }
+        function onCardToggled() { card.deckRoot.toggleOpen(card.group.key) }
+    }
     implicitHeight: col.implicitHeight + Kirigami.Units.largeSpacing * 2
     radius: Kirigami.Units.cornerRadius * 2
     // Lights up under the pointer like a session card while its header is hovered
@@ -40,8 +57,8 @@ Rectangle {
         ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.09)
         : group.unseen > 0 ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.07)
         : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.045)
-    border.width: 1
-    border.color: group.unseen > 0 ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.5)
+    border.width: activeFocus ? 2 : 1
+    border.color: activeFocus ? Kirigami.Theme.highlightColor : group.unseen > 0 ? Qt.rgba(card.tint.r, card.tint.g, card.tint.b, 0.5)
         : headerHover.hovered ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.3)
         : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.07)
     Behavior on color { Tint { quick: true } }
@@ -91,7 +108,8 @@ Rectangle {
                 opacity: 0.85
             }
             PlasmaComponents3.Label {
-                text: card.group.projects.join(", ")
+                text: card.group.name || card.group.projects.join(", ")
+                textFormat: Text.PlainText
                 font.bold: true
                 elide: Text.ElideRight
                 Layout.fillWidth: true
@@ -125,6 +143,8 @@ Rectangle {
                 tip: i18n("Close this tab and its %1 sessions", card.group.sessions.length)
                 needsConfirm: true
                 confirmText: i18n("Close %1?", card.group.sessions.length)
+                // Every session it asks about: one more in the tab, and it asks again.
+                subject: [card.group.key].concat(card.group.sessions.map(s => s.sid).sort()).join(" ")
                 onConfirmed: card.deckRoot.closeGroup(card.group)
             }
             FoldButton {
@@ -173,10 +193,10 @@ Rectangle {
                 }
 
                 Repeater {
-                    model: card.group.sessions.length
+                    model: KeyedModel { keys: card.group.sessions.map(s => s.sid) }
                     delegate: SessionRow {
-                        required property int index
-                        session: card.group.sessions[index] || card.deckRoot.noSession
+                        required property string key
+                        session: card.group.sessions.find(s => s.sid === key) || card.deckRoot.noSession
                         deckRoot: card.deckRoot
                         dnd: card.dnd
                         showProject: card.mixedProjects

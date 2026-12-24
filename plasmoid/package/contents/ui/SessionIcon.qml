@@ -24,6 +24,7 @@ PlasmaCore.ToolTipArea {
     property real hitPadX: 0
     property real hitPadY: 0
     property int tabIndex: 0
+    property string tabName: ""
     /// Fades in on creation: set for a session new to the island, not for one that
     /// was there already (the island rebuilds every icon when the count changes).
     property bool fadeIn: false
@@ -53,6 +54,7 @@ PlasmaCore.ToolTipArea {
         session: item.session
         groupSessions: item.groupSessions
         tabIndex: item.tabIndex
+        tabName: item.tabName
         deckRoot: item.deckRoot
     }
     location: Plasmoid.location

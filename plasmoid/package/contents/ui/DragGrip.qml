@@ -40,6 +40,8 @@ MouseArea {
             tapped()
         }
     }
+    // Its pane went away under the pointer: no release will come.
+    Component.onDestruction: if (dragging && dnd) dnd.cancel()
     onCanceled: {
         if (dragging) {
             dragging = false

@@ -52,12 +52,19 @@ def _is_rail(w) -> bool:
 def _tabs(boss) -> list:
     """Every tab, left to right, with its panes in reading order (top to bottom, then
     left to right) and its rail apart: [{id, windows, rails}], with 'zoomed' on a tab
-    showing one pane of several (the stack layout: its rail is hidden too)."""
+    showing one pane of several (the stack layout: its rail is hidden too), 'name', the
+    one you gave it, and 'pickers', its panes that are choosing a project."""
     out = []
     for tm in boss.all_tab_managers:
         for tab in tm:
-            ws = list(tab)
-            ws.sort(key=lambda w: (w.geometry.top // 8, w.geometry.left))
+            ws = _panes(tab)
+            if zoomed(tab):
+                # Every pane has the whole tab now: they keep the order they had.
+                was = _unzoomed.get(tab.id, [])
+                ws.sort(key=lambda w: was.index(w.id) if w.id in was else len(was))
+            else:
+                ws.sort(key=lambda w: (w.geometry.top // 8, w.geometry.left))
+                _unzoomed[tab.id] = [w.id for w in ws]
             t = {
                 'id': tab.id,
                 'windows': [w.id for w in ws if not _is_rail(w)],
@@ -65,8 +72,31 @@ def _tabs(boss) -> list:
             }
             if zoomed(tab):
                 t['zoomed'] = True
+            name = str(getattr(tab, 'name', '') or '')
+            if name:
+                t['name'] = name
+            pickers = [w.id for w in ws if (getattr(w, 'user_vars', None) or {}).get(PICK_VAR)]
+            if pickers:
+                t['pickers'] = pickers
             out.append(t)
     return out
+
+
+# The picker marks its pane with this while it asks (picker.rs).
+PICK_VAR = 'deck_pick'
+# Each tab's panes in reading order, as last seen unzoomed.
+_unzoomed: dict = {}
+
+
+def _panes(tab) -> list:
+    """The tab's windows without what lies over a pane for a moment (the palette, a
+    question): that is not a pane of its own."""
+    ws = list(tab)
+    try:
+        main = {g.main_window_id for g in tab.windows.iter_all_layoutable_groups()}
+    except Exception:
+        return ws
+    return [w for w in ws if w.id in main] or ws
 
 
 # Tabs whose pane headers the watcher turned on (zoomed ones).
@@ -161,6 +191,36 @@ def on_tab_bar_dirty(boss, window, data) -> None:
 _soon = {'queued': False}
 
 
+# F16, as a terminal sends it: the rail's sign that kitty cut its text (rail.rs, REDRAW).
+# Nobody presses F16.
+RAIL_REDRAW = b'\x1b[33~'
+_cut: set = set()
+
+
+def on_resize(boss, window, data) -> None:
+    # A pane moving in or out squeezes the rail for a moment, and what doesn't fit then is
+    # gone. While it moves panes, kitty doesn't tell programs their size: the rail, soon as
+    # wide as before, would never know. So it is told here, once things are in place.
+    if not _is_rail(window) or window.id in _cut:
+        return
+    try:
+        from kitty.fast_data_types import add_timer
+        add_timer(lambda timer_id: _redraw_rail(boss, window.id), 0.03, False)
+        _cut.add(window.id)
+    except Exception:
+        pass
+
+
+def _redraw_rail(boss, wid) -> None:
+    _cut.discard(wid)
+    try:
+        w = boss.window_id_map.get(wid)
+        if w is not None:
+            w.write_to_child(RAIL_REDRAW)
+    except Exception:
+        pass
+
+
 def _rails_soon(boss) -> None:
     _soon['queued'] = False
     _keep_rails(boss)
@@ -183,6 +243,20 @@ def _missing_rail(boss) -> bool:
     return False
 
 
+_daemon = {'sock': None}
+
+
+def _new_daemon() -> bool:
+    """Another daemon listens since the last look: it knows nothing of the tabs yet."""
+    try:
+        st = os.stat(_SOCK)
+        now = (st.st_ino, st.st_mtime_ns)
+    except OSError:
+        return False
+    was, _daemon['sock'] = _daemon['sock'], now
+    return was != now
+
+
 def _tick(timer_id) -> None:
     from kitty.boss import get_boss
     boss = get_boss()
@@ -199,8 +273,10 @@ def _tick(timer_id) -> None:
         keep_zoom_headers(boss)
     except Exception:
         pass
+    again = _new_daemon() or _timer['ticks'] % RESEND_TICKS == 0
+    _send_focus(boss, again=again)
     # Panes moving inside a tab don't touch the tab bar; check the order here too.
-    _send_order(boss, force=_timer['ticks'] % RESEND_TICKS == 0)
+    _send_order(boss, force=again)
     # Redraw when the state changed, and every 15 s so "4m" timers advance.
     if changed or _timer['ticks'] % 30 == 0:
         _timer['mtime'] = mtime
@@ -263,7 +339,17 @@ def _launch_rail(boss, tab):
     _rail_launches[tab.id].append(now)
     from kitty.launch import launch, parse_launch_args
     spec = parse_launch_args(['--type=window', '--keep-focus', f'--var={RAIL_VAR}=rail', _EXE, 'rail'])
-    return launch(boss, spec.opts, spec.args, target_tab=tab)
+    was = tab.active_window
+    rail = launch(boss, spec.opts, spec.args, target_tab=tab)
+    # --keep-focus gives the keyboard back to where you are, not to the pane this tab was on:
+    # going there later, you would type into the rail.
+    if rail is not None and was is not None and tab.active_window is not was:
+        try:
+            with boss.suppress_focus_change_events():
+                tab.set_active_window(was)
+        except AttributeError:
+            tab.set_active_window(was)
+    return rail
 
 
 # Each tab's width and its rail's, in pixels, at the last tick, and whether the rail was
@@ -291,7 +377,8 @@ def _measure(tab):
 def user_width(boss, width: int):
     """The rail width you just set, if you did: a rail that was at the deck's `width`
     is now another, in a tab still as wide as it was (so not the window being resized):
-    its edge dragged, or the resize keys on it. None if not."""
+    its edge dragged, or the resize keys on it. None if not: a session moved past the rail,
+    or made wider with the keys at the rail's cost, is no wish for another rail."""
     found = None
     for tab in list(boss.all_tabs):
         if getattr(getattr(tab, 'current_layout', None), 'name', '') != 'splits':
@@ -306,9 +393,47 @@ def user_width(boss, width: int):
         # it lays panes out. Less than a column is the same width.
         cell = rail_w / cols if cols else 1
         same_tab = abs(tab_w - was_tab_w) < cell
-        if was_pinned and same_tab and abs(rail_w - was_rail_w) >= cell and abs(cols - width) > 1:
+        if was_pinned and same_tab and abs(rail_w - was_rail_w) >= cell and abs(cols - width) > 1 and _meant(tab):
             found = cols
     return found
+
+
+# The tabs where a pane's edge was dragged since the last tick.
+_dragged: set = set()
+
+
+def _meant(tab) -> bool:
+    """You were at the rail's width: it has the keyboard, or an edge was dragged; and it is
+    still down the left."""
+    rail = next((w for w in tab if _is_rail(w)), None)
+    if rail is None or (tab.id not in _dragged and tab.active_window is not rail):
+        return False
+    root = getattr(tab.current_layout, 'pairs_root', None)
+    try:
+        return root is None or root.one == _deck()._rail_group(tab)
+    except Exception:
+        return True
+
+
+def _watch_drags(boss) -> None:
+    """Hear of every edge drag, however short: between two ticks one leaves no trace."""
+    start = getattr(boss, 'drag_resize_start', None)
+    if not callable(start) or getattr(start, '_deck_hears', False):
+        return
+
+    def drag_resize_start(*args, **kw):
+        started = start(*args, **kw)
+        _note_drag(boss)
+        return started
+
+    drag_resize_start._deck_hears = True
+    boss.drag_resize_start = drag_resize_start
+
+
+def _note_drag(boss) -> None:
+    drag = getattr(boss, 'drag_resize_of_window', None)
+    if getattr(drag, 'is_active', False) and getattr(drag, 'tab_id', None) is not None:
+        _dragged.add(drag.tab_id)
 
 
 def _note_widths(boss, width: int) -> None:
@@ -325,9 +450,11 @@ def _keep_rails(boss) -> None:
         return
     drag = getattr(boss, 'drag_resize_of_window', None)
     if getattr(drag, 'is_active', False):
+        _note_drag(boss)
         return  # an edge being dragged: let it go where it goes, then keep it there
     try:
         width = user_width(boss, cfg['width']) if cfg['enabled'] else None
+        _dragged.clear()
         if width:
             # Yours now: every rail takes it, and the daemon keeps it.
             cfg['width'] = width
@@ -343,19 +470,66 @@ def _keep_rails(boss) -> None:
 
 
 def on_load(boss, data) -> None:
-    try:
-        _install_close_hooks(boss)
-    except Exception:
-        import traceback
-        traceback.print_exc()
+    for hook in (_install_close_hooks, _install_click_hook, _watch_drags):
+        try:
+            hook(boss)
+        except Exception:
+            import traceback
+            traceback.print_exc()
     if not _timer['started']:
         from kitty.fast_data_types import add_timer
         _timer['started'] = True
         add_timer(_tick, 0.5, True)
 
 
+# The pane last reported to have the keyboard.
+_focus = {'win': None, 'queued': False}
+
+
+def focused_pane(boss):
+    """The pane that has the keyboard: the active one of the active tab of the kitty window
+    that is focused on your desktop. None when none is: you are in another app."""
+    from kitty.fast_data_types import current_focused_os_window_id
+    tm = boss.os_window_map.get(current_focused_os_window_id())
+    w = tm.active_window if tm is not None else None
+    return w.id if w is not None else None
+
+
+def _send_focus(boss, again: bool = False) -> None:
+    """`again`: say it even unchanged, for a daemon that started meanwhile."""
+    try:
+        now = focused_pane(boss)
+    except Exception:
+        return
+    was = _focus['win']
+    if now == was and not (again and now is not None):
+        return
+    if now is None:
+        sent = _send({'op': 'focus', 'kitty_window': was, 'focused': False})
+    else:
+        sent = _send({'op': 'focus', 'kitty_window': now, 'focused': True})
+    if sent:
+        _focus['win'] = now
+
+
 def on_focus_change(boss, window, data) -> None:
-    _send({'op': 'focus', 'kitty_window': window.id, 'focused': bool(data.get('focused'))})
+    # kitty calls this for a pane that becomes its tab's active one, even in a kitty that is
+    # minimized: that isn't you looking at it. And it stays quiet about some changes that are.
+    # So this only says "look again", once kitty is done with what it's doing (see _tick, too).
+    if _focus['queued']:
+        return
+    try:
+        from kitty.fast_data_types import add_timer
+        _focus['queued'] = True
+        add_timer(lambda timer_id: _focus_soon(boss), 0, False)
+    except Exception:
+        _focus['queued'] = False
+        _send_focus(boss)
+
+
+def _focus_soon(boss) -> None:
+    _focus['queued'] = False
+    _send_focus(boss)
 
 
 def on_close(boss, window, data) -> None:
@@ -365,6 +539,116 @@ def on_close(boss, window, data) -> None:
 def on_set_user_var(boss, window, data) -> None:
     if window.id == _dialog.get('win') and data.get('key') == ANSWER_VAR:
         _answer(boss, data.get('value') == 'close')
+
+
+# ---- The click that focuses the rail --------------------------------------------------
+# A click in a pane that isn't the active one only focuses it: kitty tells the program there
+# neither the press nor the release. In the rail that is nearly every click, and it may be the
+# start of a drag. kitty says which pane such a click focuses, so from there until the button
+# is up the deck takes the mouse and passes it on to the rail, press and release included.
+# Without this hook (a kitty whose internals moved) the rail guesses (rail.rs, on_focus).
+
+# F17, as in deck.py: the focus that comes next is no click to guess at.
+RAIL_KEYBOARD_FOCUS = b'\x1b[34~'
+# The click being passed on: the rail's window, the cell it was in, whether the rail has the press.
+_held: dict = {}
+
+
+def _install_click_hook(boss) -> None:
+    import functools
+    cls = type(boss)
+    if getattr(cls, '_deck_click_hooked', False):
+        return
+    if not (callable(getattr(cls, 'switch_focus_to_in_active_tab', None)) and callable(getattr(cls, 'mouse_event', None))):
+        return
+    from kitty.fast_data_types import cell_size_for_window, get_mouse_data_for_window, redirect_mouse_handling, send_mouse_event  # noqa: F401
+    orig = cls.switch_focus_to_in_active_tab
+
+    @functools.wraps(orig)
+    def switch_focus_to_in_active_tab(self, window_id, *args, **kw):
+        _before_click_focus(self, window_id)
+        orig(self, window_id, *args, **kw)
+
+    cls.switch_focus_to_in_active_tab = switch_focus_to_in_active_tab
+    cls._deck_click_hooked = True
+
+
+def _before_click_focus(boss, window_id) -> None:
+    try:
+        w = boss.window_id_map.get(window_id)
+        if w is None or not _is_rail(w) or getattr(boss, 'mouse_handler', None) is not None:
+            return
+        from kitty.fast_data_types import get_mouse_data_for_window, redirect_mouse_handling
+        at = get_mouse_data_for_window(w.os_window_id, w.tab_id, w.id)
+        if not at:
+            return
+        w.write_to_child(RAIL_KEYBOARD_FOCUS)
+        _held.clear()
+        _held.update(win=w.id, cell=(at['cell_x'], at['cell_y']), pressed=False)
+        boss.mouse_handler = lambda ev: _mouse_held(boss, ev)
+        redirect_mouse_handling(True)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        _let_go(boss)
+
+
+def _let_go(boss) -> None:
+    _held.clear()
+    boss.mouse_handler = None
+    from kitty.fast_data_types import redirect_mouse_handling
+    redirect_mouse_handling(False)
+
+
+def _mouse_held(boss, ev) -> None:
+    # Whatever happens here, the mouse goes back to kitty once the button is up.
+    from kitty.fast_data_types import DRAG, GLFW_MOUSE_BUTTON_LEFT, PRESS, RELEASE
+    held = ev.currently_pressed_button == GLFW_MOUSE_BUTTON_LEFT
+    try:
+        w = boss.window_id_map.get(_held.get('win'))
+        if w is None:
+            held = False
+            return
+        # Only now is it known which button it was: another one is no click here.
+        ours = held or ev.button == GLFW_MOUSE_BUTTON_LEFT
+        if ours and not _held['pressed']:
+            _held['pressed'] = True
+            _pass_on(w, PRESS, cell=_held['cell'])
+        if not held and _held['pressed']:
+            _pass_on(w, RELEASE, ev)
+        elif held and ev.button < 0:
+            _pass_on(w, DRAG, ev)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        held = False
+    finally:
+        if not held:
+            _let_go(boss)
+
+
+def _pass_on(w, action, ev=None, cell=None) -> None:
+    """The mouse at `ev` (or in the middle of `cell`), as kitty would report it to the pane."""
+    from kitty.fast_data_types import cell_size_for_window, send_mouse_event
+    cw, ch = cell_size_for_window(w.os_window_id)
+    if cell is not None:
+        (x, y), px, py = cell, (cell[0] + 0.5) * cw, (cell[1] + 0.5) * ch
+    else:
+        g = w.geometry
+        # The pane's own header, above its text.
+        header = ch if getattr(w, 'show_title_bar', False) and _header_on_top() else 0
+        px, py = max(0, ev.x - g.left), max(0, ev.y - g.top - header)
+        x, y = min(int(px / cw), w.screen.columns - 1), min(int(py / ch), w.screen.lines - 1)
+    # 1: the left button, counted as terminals do.
+    send_mouse_event(w.screen, x, y, 1, action, 0, round(px), round(py))
+
+
+def _header_on_top() -> bool:
+    try:
+        from kitty.fast_data_types import get_options
+        return get_options().window_title_bar == 'top'
+    except Exception:
+        return True
 
 
 # ---- Closing the deck ---------------------------------------------------------------
@@ -428,13 +712,16 @@ def _ask(boss, kind, os_window_id) -> bool:
         boss.set_active_window(open_one, switch_os_window_if_needed=True)
         return True
     from kitty.launch import launch, parse_launch_args
-    cmd = [_EXE, 'confirm-close'] + (['--quit'] if kind == 'quit' else [])
+    ids = [] if kind == 'quit' else [w.id for tab in tm for w in _panes(tab) if not _is_rail(w)]
+    others = kind == 'window' and any(other is not tm and any(_panes(t) for t in other) for other in boss.all_tab_managers)
+    # With another window of the deck open, only this one's sessions end.
+    cmd = [_EXE, 'confirm-close'] + (['--quit'] if kind == 'quit' else ['--windows', ','.join(map(str, ids)) or '0'] if others else [])
     spec = parse_launch_args(['--type=tab', '--location=after', f'--var={DIALOG_VAR}=1', '--tab-title=Close the deck?', *cmd])
     w = launch(boss, spec.opts, spec.args, target_tab=tm.active_tab)
     if w is None:
         return False
     _dialog.clear()
-    _dialog.update(win=w.id, kind=kind, os_window=tm.os_window_id, done=False)
+    _dialog.update(win=w.id, kind=kind, os_window=tm.os_window_id, done=False, whole=not others)
     w.actions_on_close.append(_on_dialog_closed)
     if kind == 'quit':
         from kitty.fast_data_types import CLOSE_BEING_CONFIRMED, set_application_quit_request
@@ -454,6 +741,9 @@ def _answer(boss, confirmed: bool) -> None:
         return
     _dialog['done'] = True
     from kitty.fast_data_types import IMPERATIVE_CLOSE_REQUESTED, NO_CLOSE_REQUESTED, set_application_quit_request
+    if confirmed:
+        # Before the panes go: the workspace is saved as it is now.
+        _send({'op': 'leaving', 'whole': _dialog.get('whole', True)})
     if _dialog['kind'] == 'quit':
         if confirmed:
             watchers_agree = getattr(boss, '_call_on_quit_watchers', None)

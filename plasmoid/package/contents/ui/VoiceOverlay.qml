@@ -40,8 +40,13 @@ PlasmaCore.Dialog {
     readonly property bool motion: Kirigami.Units.longDuration > 1
     readonly property string shortcut: "Meta+Space"
 
+    /// The prompt whose card you hid while its session was starting.
+    property var hidden: 0
+
     /// What the voice process said last: a new prompt opens the card.
     function show(next) {
+        // Hidden stays hidden, unless it went wrong.
+        if (next.started === hidden && next.phase !== "error") return
         const fresh = next.started !== voice.started
         if (fresh) {
             greeting = greetings[Math.floor(Math.random() * greetings.length)]
@@ -251,6 +256,7 @@ PlasmaCore.Dialog {
                             : overlay.finished ? i18n("On it!")
                             : overlay.failed ? (overlay.voice.message || i18n("Something went wrong"))
                             : ""
+                        textFormat: Text.PlainText
                         font.weight: Font.DemiBold
                         font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.25
                         wrapMode: Text.Wrap
@@ -266,6 +272,7 @@ PlasmaCore.Dialog {
                                                        : i18n("New session in %1", overlay.voice.project))
                             : overlay.failed ? i18n("Press %1 to try again", overlay.shortcut)
                             : ""
+                        textFormat: Text.PlainText
                         opacity: 0.7
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
@@ -275,7 +282,9 @@ PlasmaCore.Dialog {
                 PlasmaComponents3.ToolButton {
                     icon.name: overlay.finished ? "go-next-symbolic" : "dialog-close-symbolic"
                     display: PlasmaComponents3.AbstractButton.IconOnly
-                    text: overlay.finished ? i18n("Show the deck") : i18n("Cancel")
+                    // Once the session is starting there is nothing left to cancel: it only closes
+                    // the card.
+                    text: overlay.finished ? i18n("Show the deck") : overlay.phase === "starting" ? i18n("Hide") : i18n("Cancel")
                     PlasmaComponents3.ToolTip.text: text
                     PlasmaComponents3.ToolTip.visible: hovered
                     Layout.alignment: Qt.AlignTop
@@ -285,8 +294,10 @@ PlasmaCore.Dialog {
                             // behind whatever tab the deck was showing.
                             const sid = overlay.voice.sid || ""
                             overlay.deckRoot.run(sid.length > 0 ? "activate " + overlay.deckRoot.shellQuote(sid) : "toggle")
-                        } else if (overlay.listening || overlay.working) {
+                        } else if (overlay.phase !== "starting" && (overlay.listening || overlay.working)) {
                             overlay.deckRoot.run("voice cancel")
+                        } else if (overlay.phase === "starting") {
+                            overlay.hidden = overlay.voice.started
                         }
                         overlay.visible = false
                     }
@@ -325,6 +336,7 @@ PlasmaCore.Dialog {
             PlasmaComponents3.Label {
                 visible: (overlay.voice.text || "").length > 0
                 text: "“" + (overlay.voice.text || "") + "”"
+                textFormat: Text.PlainText
                 font.italic: true
                 wrapMode: Text.Wrap
                 maximumLineCount: 4

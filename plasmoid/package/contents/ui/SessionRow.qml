@@ -27,6 +27,24 @@ Rectangle {
     readonly property bool hot: hover.hovered
     readonly property bool open: deckRoot.isOpen(session.sid)
 
+// By keyboard: Tab or the arrows reach it, Enter opens it, Space or Right unfolds it.
+    readonly property bool navigable: true
+    activeFocusOnTab: true
+    Accessible.role: Accessible.Button
+    Accessible.name: i18n("%1, %2", session.project, deckRoot.statusLabel(session.status))
+    Accessible.onPressAction: deckRoot.activate(session.sid)
+    Keys.onPressed: event => {
+        // Only its own: a key its prompt box has no use for comes by here too.
+        if (activeFocus && deckRoot.cardKey(event, open)) event.accepted = true
+    }
+    Connections {
+        target: row.deckRoot
+        enabled: row.activeFocus
+        function onCardChosen() { row.deckRoot.activate(row.session.sid) }
+        function onCardToggled() { row.deckRoot.toggleOpen(row.session.sid) }
+    }    border.width: activeFocus ? 2 : 0
+    border.color: Kirigami.Theme.highlightColor
+
     implicitHeight: col.implicitHeight + Kirigami.Units.smallSpacing * 2
     radius: Kirigami.Units.cornerRadius
     readonly property bool lifted: !!(dnd && dnd.session && dnd.session.sid === session.sid)
@@ -83,6 +101,7 @@ Rectangle {
             PlasmaComponents3.Label {
                 visible: row.showProject
                 text: row.session.project
+                textFormat: Text.PlainText
                 font.bold: true
                 elide: Text.ElideRight
                 Layout.maximumWidth: Kirigami.Units.gridUnit * 7
@@ -90,6 +109,7 @@ Rectangle {
             PlasmaComponents3.Label {
                 text: row.session.error ? "⚠ " + row.session.error
                     : (row.session.last_action || row.session.last_prompt || i18n("Ready"))
+                textFormat: Text.PlainText
                 color: row.session.error ? row.tint : Kirigami.Theme.textColor
                 opacity: 0.75
                 elide: Text.ElideRight
@@ -115,8 +135,9 @@ Rectangle {
             ConfirmButton {
                 tip: i18n("Close this session")
                 needsConfirm: row.busy
+                subject: row.session.sid
                 opacity: row.hot || armed ? 1 : 0.35
-                onConfirmed: row.deckRoot.closeSession(row.session.sid)
+                onConfirmed: row.deckRoot.closeSession(row.session.sid, row.busy)
             }
             FoldButton {
                 open: row.open

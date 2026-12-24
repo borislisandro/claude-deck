@@ -93,10 +93,42 @@ pub struct Session {
     /// the background.
     #[serde(default)]
     pub bg_agents: Vec<Agent>,
+    /// Other work Claude says is still running that no process or agent file shows (a
+    /// workflow, a cloud session, a shell out of our sight). Only Claude can say it ended:
+    /// it wakes up for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bg_tasks: Vec<String>,
+    /// Claude itself said, when the turn ended, what is still running (its Stop hook's
+    /// `background_tasks`), so nothing has to be guessed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bg_known: bool,
+    /// Every shell Claude listed was found among its processes, by its command: any other
+    /// shell in the process tree (another pane's moved conversation) isn't this session's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bg_match: bool,
     /// When the background work was last seen to have all finished, while Claude has
     /// not picked up yet.
     #[serde(default)]
     pub bg_done: Option<u64>,
+    /// Its Claude reports an Esc through the `Interrupt` hook: no need to watch its screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt_hook: bool,
+    /// The command a pending Bash permission is about: once it runs, you said yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_command: Option<String>,
+    /// A notification for the current state was held back (you were in the deck, or had
+    /// the pane on screen). Sent later, should you leave without looking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owed: bool,
+    /// Your phone was pinged about the current state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phoned: bool,
+    /// When you were first told about the current state (unix ms); reminders count from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified: Option<u64>,
+    /// What its Claude was started with besides the config's arguments, for a restore.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     /// What each Agent call is about, until its SubagentStart names the agent.
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     agent_queue: std::collections::VecDeque<String>,
@@ -113,13 +145,57 @@ pub struct Agent {
 
 impl Session {
     pub fn has_background(&self) -> bool {
-        !self.bg_shells.is_empty() || !self.bg_agents.is_empty()
+        !self.bg_shells.is_empty() || !self.bg_agents.is_empty() || !self.bg_tasks.is_empty()
+    }
+
+    /// Take over what Claude said is still running when its turn ended. `bg_shells` holds
+    /// what the process tree showed at that moment.
+    fn take_tasks(&mut self, tasks: &[Value], now: u64) {
+        let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let (mut commands, mut agents, mut others) = (vec![], vec![], vec![]);
+        for t in tasks {
+            if !matches!(text(t, "status").as_str(), "" | "running" | "pending") {
+                continue;
+            }
+            let (kind, id, about) = (text(t, "type"), text(t, "id"), text(t, "description"));
+            let command = first_line(&text(t, "command"), 300);
+            if kind == "subagent" && !id.is_empty() {
+                let known = self.bg_agents.iter().find(|a| a.id == id).cloned();
+                let what = [about, text(t, "agent_type"), "agent".into()].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+                agents.push(known.unwrap_or(Agent { id, what, last: now }));
+            } else if !command.is_empty() {
+                commands.push(command);
+            } else {
+                others.push([about, kind, "a task".into()].into_iter().find(|s| !s.is_empty()).unwrap_or_default());
+            }
+        }
+        let seen = std::mem::take(&mut self.bg_shells);
+        self.bg_match = commands.iter().all(|c| seen.iter().any(|s| same_command(s, c)));
+        if self.bg_match {
+            self.bg_shells = commands;
+        } else if !seen.is_empty() {
+            // Shells are there, but not under the commands Claude named: trust the processes.
+            self.bg_shells = seen;
+        } else {
+            others.extend(commands);
+        }
+        self.bg_agents = agents;
+        self.bg_tasks = others;
+        self.bg_known = true;
+    }
+
+    /// Of the shells in the process tree, those that are this session's.
+    fn own_shells(&self, seen: Vec<String>) -> Vec<String> {
+        if !self.bg_match {
+            return seen;
+        }
+        seen.into_iter().filter(|s| self.bg_shells.iter().any(|c| same_command(s, c))).collect()
     }
 
     /// "Waiting on cargo build", "Waiting on 3 background tasks".
     fn waiting_text(&self) -> String {
-        let n = self.bg_shells.len() + self.bg_agents.len();
-        match (self.bg_shells.first(), self.bg_agents.first()) {
+        let n = self.bg_shells.len() + self.bg_agents.len() + self.bg_tasks.len();
+        match (self.bg_shells.first().or(self.bg_tasks.first()), self.bg_agents.first()) {
             _ if n > 1 => format!("Waiting on {n} background tasks"),
             (Some(cmd), _) => format!("Waiting on {}", truncate(cmd, 50)),
             (None, Some(a)) => format!("Waiting on agent: {}", truncate(&a.what, 44)),
@@ -128,12 +204,23 @@ impl Session {
     }
 }
 
+/// Whether two first lines are of the same command; either may have been cut short.
+fn same_command(a: &str, b: &str) -> bool {
+    let cut = |s: &str| s.strip_suffix('…').map(String::from);
+    match (cut(a), cut(b)) {
+        (None, None) => a == b,
+        (Some(a), None) => b.starts_with(&a),
+        (None, Some(b)) => a.starts_with(&b),
+        (Some(a), Some(b)) => a.starts_with(&b) || b.starts_with(&a),
+    }
+}
+
 /// How long a background agent may stay silent before it is presumed gone (its
 /// SubagentStop was lost). Its next tool call brings it back.
 pub const AGENT_QUIET_MS: u64 = 15 * 60_000;
 /// How long Claude gets to pick up after its background work finished before the
-/// session counts as waiting on you.
-pub const BG_GRACE_MS: u64 = 30_000;
+/// session counts as waiting on you. It wakes up within a second when it does.
+pub const BG_GRACE_MS: u64 = 10_000;
 
 /// What an MCP server's question is recorded as in `pending_tool`: it has no tool name.
 const ELICITATION: &str = "\u{0}elicitation";
@@ -219,6 +306,11 @@ pub fn friendly_model(id: &str) -> String {
         name.push_str(&format!(" ({c})"));
     }
     name
+}
+
+/// A pane's title without the spinner or mark Claude puts in front ("✳ Fix the login").
+pub fn topic(title: &str) -> &str {
+    title.trim_start_matches(|c: char| !(c.is_alphanumeric() || "([{\"'#@./~_-".contains(c))).trim()
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -314,6 +406,17 @@ impl Store {
         sids
     }
 
+    /// Which conversation a pane that just registered is on: `resume`, or none yet when it
+    /// starts afresh. Neither: what it was on before.
+    pub fn set_conversation(&mut self, sid: &str, resume: Option<String>, fresh: bool) {
+        let Some(s) = self.get_mut(sid) else { return };
+        if (fresh || resume.is_some()) && s.claude_session_id != resume {
+            s.claude_session_id = resume;
+            s.transcript_path = None;
+            s.title = None;
+        }
+    }
+
     /// A session pane started (from `run-session`). Re-registering an existing sid
     /// (resume after an exit) keeps its place in the order.
     pub fn register(&mut self, sid: &str, kitty_window: Option<u64>, cwd: &str, now: u64) {
@@ -328,6 +431,8 @@ impl Store {
             s.since = now;
             s.exit_code = None;
             s.error = None;
+            // Nothing heard from this Claude yet (it may be at its trust question).
+            s.last_event = 0;
             return;
         }
         self.next_index += 1;
@@ -349,7 +454,8 @@ impl Store {
             exit_code: None,
             created: now,
             reminded: false,
-            last_event: now,
+            last_event: 0,
+            args: vec![],
             model_id: None,
             model: None,
             title: None,
@@ -359,7 +465,15 @@ impl Store {
             claude_pid: None,
             bg_shells: vec![],
             bg_agents: vec![],
+            bg_tasks: vec![],
+            bg_known: false,
+            bg_match: false,
             bg_done: None,
+            interrupt_hook: false,
+            pending_command: None,
+            owed: false,
+            phoned: false,
+            notified: None,
             agent_queue: Default::default(),
         });
         self.renumber();
@@ -438,8 +552,7 @@ impl Store {
         let mut changed = false;
         for s in &mut self.sessions {
             let Some(raw) = s.kitty_window.and_then(|w| titles.get(&w.to_string())) else { continue };
-            // Without the spinner or mark Claude puts in front ("✳ Fix the login").
-            let t = raw.trim_start_matches(|c: char| !(c.is_alphanumeric() || "([{\"'#@./~_-".contains(c))).trim();
+            let t = topic(raw);
             let lower = t.to_lowercase();
             let says_nothing = t.is_empty() || matches!(lower.as_str(), "claude" | "claude code") || lower == s.project.to_lowercase();
             let title = (!says_nothing).then(|| t.to_string());
@@ -480,6 +593,9 @@ impl Store {
         s.status = to;
         s.since = now;
         s.reminded = false;
+        s.owed = false;
+        s.phoned = false;
+        s.notified = None;
         // Working and Exited need no attention; the attention states are seen only
         // if you are looking at that pane when they arrive.
         s.seen = !to.wants_attention() || looking;
@@ -488,9 +604,11 @@ impl Store {
         }
         if to != Status::NeedsYou {
             s.pending_tool = None;
+            s.pending_command = None;
         }
         if to != Status::Background {
             s.bg_done = None;
+            s.bg_tasks.clear();
         }
         if to == Status::Exited {
             s.bg_shells.clear();
@@ -541,7 +659,14 @@ impl Store {
         // pending yellow back to green and withdraw its notification.
         let agent_id = p.get("agent_id").and_then(Value::as_str).filter(|a| !a.is_empty());
         let from_subagent = agent_id.is_some();
+        // The turn is over and Claude said nothing of this agent was left running: it is one
+        // of Claude's own helpers (it suggests a next prompt, say), and changes nothing.
+        let helper = status == Some(Status::YourTurn)
+            && self.get(sid).is_some_and(|s| s.bg_known && !s.bg_agents.iter().any(|a| Some(a.id.as_str()) == agent_id));
         if let (Some(id), Some(s)) = (agent_id, self.get_mut(sid)) {
+            if helper && matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "SubagentStart" | "SubagentStop") {
+                return None;
+            }
             if event == "SubagentStop" {
                 s.bg_agents.retain(|a| a.id != id);
             } else if let Some(a) = s.bg_agents.iter_mut().find(|a| a.id == id) {
@@ -605,6 +730,13 @@ impl Store {
                 let t = self.set_status(sid, Status::YourTurn, now);
                 if let Some(s) = self.get_mut(sid) {
                     s.seen = true;
+                    // A conversation resumed (or brought from the cloud) in another folder: the
+                    // pane is about that one now. Only here: a hook's folder otherwise follows
+                    // Claude's own `cd`s.
+                    if source == "resume" && cwd != s.cwd && std::path::Path::new(cwd).is_dir() {
+                        s.cwd = cwd.to_string();
+                        s.project = project_name(cwd);
+                    }
                     if matches!(source, "clear" | "resume") {
                         s.last_action = None;
                         s.last_prompt = None;
@@ -616,10 +748,14 @@ impl Store {
             }
             "UserPromptSubmit" => {
                 if let Some(prompt) = p.get("prompt").and_then(Value::as_str) {
+                    // Background work that ended wakes Claude with a prompt of its own.
+                    let woken = prompt.trim_start().starts_with("<task-notification>");
                     let line = first_line(prompt, 80);
                     if let Some(s) = self.get_mut(sid) {
-                        s.last_prompt = Some(line);
-                        s.last_action = Some("Thinking".into());
+                        if !woken {
+                            s.last_prompt = Some(line);
+                        }
+                        s.last_action = Some(if woken { "Picking up background results" } else { "Thinking" }.into());
                     }
                 }
                 self.set_status(sid, Status::Working, now)
@@ -656,12 +792,35 @@ impl Store {
                 set_action(self, "Compacting the conversation".into());
                 self.set_status(sid, Status::Working, now)
             }
+            // `/compact` typed by you is no turn: no Stop follows. One in the middle of a turn
+            // ("auto") changes nothing, the turn goes on.
+            "PostCompact" => {
+                if from_subagent || p.get("trigger").and_then(Value::as_str) != Some("manual") {
+                    return None;
+                }
+                let waiting = self.get(sid).filter(|s| s.has_background()).map(Session::waiting_text);
+                set_action(self, waiting.clone().unwrap_or_else(|| "Compacted the conversation".into()));
+                self.set_status(sid, if waiting.is_some() { Status::Background } else { Status::YourTurn }, now)
+            }
+            // You (or something) stopped the turn. At the terminal, you are looking at it.
+            "Interrupt" if from_subagent => None,
+            "Interrupt" => {
+                let is = |k: &str, want: &str| p.get(k).and_then(Value::as_str).is_none_or(|v| v == want);
+                let here = is("source", "user") && is("via", "terminal");
+                self.stopped(sid, here, now)
+            }
             "PermissionRequest" => {
                 let what = describe_tool(tool, &input);
                 // Questions and plans read fine on their own; tools get "Wants to:".
                 set_action(self, if matches!(tool, "AskUserQuestion" | "ExitPlanMode") { what } else { format!("Wants to: {what}") });
                 let t = self.set_status(sid, Status::NeedsYou, now);
                 self.set_pending(sid, tool);
+                let command = first_line(input.get("command").and_then(Value::as_str).unwrap_or(""), 300);
+                if let Some(s) = self.get_mut(sid) {
+                    // One running already (in the background) says nothing about this one.
+                    let running = s.bg_shells.iter().any(|c| same_command(c, &command));
+                    s.pending_command = (tool == "Bash" && !command.is_empty() && !running).then_some(command);
+                }
                 t
             }
             "Elicitation" => {
@@ -691,8 +850,16 @@ impl Store {
                 }
             }
             "Stop" => {
-                // Work Claude left running (the daemon looked for shells just before this)
-                // brings it back by itself: the turn is over, but it is not your turn.
+                // Work Claude left running brings it back by itself: the turn is over, but the
+                // session isn't done, and it is not your turn. Claude (2.1.3xx on) lists that
+                // work; before, it is what the hooks and the process tree said.
+                let tasks = p.get("background_tasks").and_then(Value::as_array);
+                if let Some(s) = self.get_mut(sid) {
+                    match tasks {
+                        Some(tasks) => s.take_tasks(tasks, now),
+                        None => (s.bg_known, s.bg_match) = (false, false),
+                    }
+                }
                 let waiting = self.get(sid).filter(|s| s.has_background()).map(Session::waiting_text);
                 set_action(self, waiting.clone().unwrap_or_else(|| "Finished".into()));
                 self.set_status(sid, if waiting.is_some() { Status::Background } else { Status::YourTurn }, now)
@@ -749,7 +916,11 @@ impl Store {
             return (false, None);
         }
         let agents = s.bg_agents.len();
-        s.bg_agents.retain(|a| now.saturating_sub(a.last) < AGENT_QUIET_MS);
+        // An agent running one long command is silent too, but its shell is there.
+        if shells.is_empty() {
+            s.bg_agents.retain(|a| now.saturating_sub(a.last) < AGENT_QUIET_MS);
+        }
+        let shells = s.own_shells(shells);
         let mut changed = s.bg_shells != shells || s.bg_agents.len() != agents;
         s.bg_shells = shells;
         if s.has_background() {
@@ -786,6 +957,30 @@ impl Store {
         (changed, None)
     }
 
+    /// The computer slept for `ms`: that silence was not the agents'.
+    pub fn slept(&mut self, ms: u64) {
+        for a in self.sessions.iter_mut().flat_map(|s| s.bg_agents.iter_mut()) {
+            a.last = a.last.saturating_add(ms);
+        }
+    }
+
+    /// The command a pending Bash permission is about is running among `shells`: you said
+    /// yes. No hook says so until it ends, which can be a long build later.
+    pub fn approved(&mut self, sid: &str, shells: &[String], now: u64) -> Option<Transition> {
+        let s = self.get(sid).filter(|s| s.status == Status::NeedsYou)?;
+        let command = s.pending_command.as_deref()?;
+        if !shells.iter().any(|c| same_command(c, command)) {
+            return None;
+        }
+        let action = s.last_action.as_deref().map(|a| a.strip_prefix("Wants to: ").unwrap_or(a).to_string());
+        self.rev += 1;
+        let t = self.set_status(sid, Status::Working, now);
+        if let Some(s) = self.get_mut(sid) {
+            s.last_action = action;
+        }
+        t
+    }
+
     /// Forget background agents that are known to have finished (see
     /// [`crate::procs::finished_agents`]) although no SubagentStop said so.
     pub fn forget_agents(&mut self, sid: &str, ids: &[String]) {
@@ -820,6 +1015,11 @@ impl Store {
     /// The user pressed Esc mid-turn: Claude stops without a Stop hook. They are
     /// at the keyboard, so the red state counts as seen.
     pub fn interrupted(&mut self, sid: &str, now: u64) -> Option<Transition> {
+        self.stopped(sid, true, now)
+    }
+
+    /// The turn was stopped; `here`: by you, at this keyboard.
+    fn stopped(&mut self, sid: &str, here: bool, now: u64) -> Option<Transition> {
         // Esc at a permission prompt or a question stops the turn just the same.
         if !matches!(self.get(sid).map(|s| s.status), Some(Status::Working | Status::NeedsYou)) {
             return None;
@@ -827,14 +1027,14 @@ impl Store {
         self.rev += 1;
         let t = self.set_status(sid, Status::YourTurn, now);
         if let Some(s) = self.get_mut(sid) {
-            s.seen = true;
+            s.seen |= here;
             s.last_action = Some("Interrupted".into());
             // Esc stops the agents of the turn, and no SubagentStop says so. A background
             // agent that survives is tracked again at its next tool call.
             s.bg_agents.clear();
             s.agent_queue.clear();
         }
-        t.map(|mut t| { t.seen = true; t })
+        t.map(|mut t| { t.seen |= here; t })
     }
 
     /// The session whose pane has keyboard focus, if any.
@@ -1423,7 +1623,7 @@ mod tests {
         use crate::proto::TabInfo;
         let mut st = store_with_session(); // s1 in pane 7
         st.register("s2", Some(8), "/p/b", 2);
-        st.tabs = vec![TabInfo { id: 1, windows: vec![7, 8], rails: vec![20], zoomed: false }, TabInfo { id: 2, windows: vec![9], rails: vec![21], zoomed: false }];
+        st.tabs = vec![TabInfo { id: 1, windows: vec![7, 8], rails: vec![20], ..Default::default() }, TabInfo { id: 2, windows: vec![9], rails: vec![21], ..Default::default() }];
         // Nothing focused yet, and the rail takes focus: its tab's first session.
         st.focus_changed(20, true);
         assert_eq!(st.near_session_window(), Some(7));
@@ -1447,7 +1647,7 @@ mod tests {
     fn moving_a_pane_to_a_workspace() {
         use crate::proto::TabInfo;
         let st = Store {
-            tabs: vec![TabInfo { id: 1, windows: vec![7, 8], rails: vec![20], zoomed: false }, TabInfo { id: 5, windows: vec![9], rails: vec![], zoomed: false }],
+            tabs: vec![TabInfo { id: 1, windows: vec![7, 8], rails: vec![20], ..Default::default() }, TabInfo { id: 5, windows: vec![9], rails: vec![], ..Default::default() }],
             ..Default::default()
         };
         assert_eq!(st.move_target(7, 2), Ok(Some(9)), "beside workspace 2's first pane");
@@ -1573,7 +1773,7 @@ mod tests {
             st.set_titles(&titles(nothing));
             assert_eq!(st.get("s1").unwrap().title, None, "{nothing:?} says nothing");
         }
-        st.tabs = vec![crate::proto::TabInfo { id: 1, windows: vec![7, 8], rails: vec![9], zoomed: false }];
+        st.tabs = vec![crate::proto::TabInfo { id: 1, windows: vec![7, 8], rails: vec![9], ..Default::default() }];
         st.window_closed(8);
         assert_eq!(st.tabs[0].windows, vec![7], "a pane that isn't a session leaves too");
         st.window_closed(7);
@@ -1927,5 +2127,111 @@ mod tests {
         let s: Session = serde_json::from_value(v).unwrap();
         assert!(!s.has_background());
         assert_eq!(serde_json::to_value(Status::Background).unwrap(), json!("background"));
+    }
+
+    fn task(kind: &str, id: &str, text: &str) -> Value {
+        let key = if kind == "shell" { "command" } else { "description" };
+        json!({"id": id, "type": kind, "status": "running", key: text})
+    }
+
+    #[test]
+    fn claude_says_what_still_runs_when_a_turn_ends() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "go"})), 10);
+        st.apply_hook("s1", None, &agent("SubagentStart", "a1", json!({})), 11);
+        // Its SubagentStop got lost, but nothing runs: your turn, at once.
+        let t = st.apply_hook("s1", None, &hook("Stop", json!({"background_tasks": []})), 20).unwrap();
+        assert_eq!((t.to, t.seen), (Status::YourTurn, false));
+        assert!(st.get("s1").unwrap().bg_agents.is_empty());
+
+        // A dev server left running: still running, whatever else is over.
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "serve"})), 30);
+        st.set_shells("s1", vec!["npm run dev".into(), "another pane's build".into()]);
+        let t = st.apply_hook("s1", None, &hook("Stop", json!({"background_tasks": [task("shell", "b1", "npm run dev\n")]})), 40).unwrap();
+        assert_eq!((t.to, t.seen), (Status::Background, true));
+        assert_eq!(st.get("s1").unwrap().bg_shells, ["npm run dev"], "only its own");
+        for i in 1..100 {
+            let seen = vec!["npm run dev".into(), "another pane's build".into()];
+            assert_eq!(st.settle("s1", seen, false, 40 + i * 60_000).1, None, "however long it runs");
+        }
+        // It ends; the other pane's shell doesn't hold this session up.
+        let end = 10_000_000;
+        assert_eq!(st.settle("s1", vec!["another pane's build".into()], false, end).1, None);
+        assert_eq!(st.settle("s1", vec!["another pane's build".into()], false, end + BG_GRACE_MS).1.map(|t| t.to), Some(Status::YourTurn));
+    }
+
+    #[test]
+    fn work_nobody_can_see_ends_when_claude_says_so() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "go"})), 10);
+        // A workflow has no process; nor does a shell under a service that isn't ours to see.
+        let tasks = json!([task("workflow", "w1", "Nightly review"), task("shell", "b1", "make"), {"id": "x", "type": "shell", "status": "completed", "command": "ls"}]);
+        st.apply_hook("s1", None, &hook("Stop", json!({"background_tasks": tasks})), 20);
+        let s = st.get("s1").unwrap();
+        assert_eq!((s.status, s.bg_tasks.len(), s.last_action.as_deref()), (Status::Background, 2, Some("Waiting on 2 background tasks")));
+        assert_eq!(st.settle("s1", vec![], false, 90_000_000), (false, None), "no process proves nothing");
+        // It ends: Claude wakes up, with a prompt that isn't yours.
+        let t = st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "<task-notification>\n<task-id>w1</task-id>"})), 30).unwrap();
+        assert_eq!(t.to, Status::Working);
+        let s = st.get("s1").unwrap();
+        assert_eq!((s.last_prompt.as_deref(), s.last_action.as_deref()), (Some("go"), Some("Picking up background results")));
+        assert_eq!(st.apply_hook("s1", None, &hook("Stop", json!({"background_tasks": []})), 40).unwrap().to, Status::YourTurn);
+    }
+
+    #[test]
+    fn claudes_own_helpers_do_not_take_back_a_finished_turn() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "go"})), 10);
+        st.apply_hook("s1", None, &hook("Stop", json!({"background_tasks": []})), 20);
+        for ev in ["SubagentStart", "PreToolUse", "PostToolUse", "SubagentStop"] {
+            assert_eq!(st.apply_hook("s1", None, &agent(ev, "helper", json!({"tool_name": "Read"})), 30), None);
+        }
+        let s = st.get("s1").unwrap();
+        assert_eq!((s.status, s.seen, s.last_action.as_deref()), (Status::YourTurn, false, Some("Finished")));
+    }
+
+    #[test]
+    fn compacting_by_hand_ends_and_an_interrupt_from_afar_is_news() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", None, &hook("PreCompact", json!({"trigger": "manual"})), 10);
+        assert_eq!(st.get("s1").unwrap().status, Status::Working);
+        assert_eq!(st.apply_hook("s1", None, &hook("PostCompact", json!({"trigger": "manual"})), 20).unwrap().to, Status::YourTurn);
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "go"})), 30);
+        assert_eq!(st.apply_hook("s1", None, &hook("PostCompact", json!({"trigger": "auto"})), 40), None, "the turn goes on");
+        // Esc at the terminal: you are there. From the phone: this computer didn't see it.
+        let t = st.apply_hook("s1", None, &hook("Interrupt", json!({"source": "user", "reason": "stop", "via": "terminal"})), 50).unwrap();
+        assert_eq!((t.to, t.seen), (Status::YourTurn, true));
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "go"})), 60);
+        let t = st.apply_hook("s1", None, &hook("Interrupt", json!({"source": "user", "via": "remote"})), 70).unwrap();
+        assert_eq!((t.to, t.seen), (Status::YourTurn, false));
+    }
+
+    #[test]
+    fn an_approved_command_turns_green_when_it_starts() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", None, &hook("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {"command": "\ncargo build --release"}})), 10);
+        assert_eq!(st.approved("s1", &["npm run dev".into()], 20), None, "some other shell");
+        let t = st.approved("s1", &["npm run dev".into(), "cargo build --release".into()], 30).unwrap();
+        assert_eq!((t.from, t.to), (Status::NeedsYou, Status::Working));
+        assert_eq!(st.get("s1").unwrap().last_action.as_deref(), Some("Running cargo build --release"));
+        // Asked about a command that already runs in the background: its running says nothing.
+        st.set_shells("s1", vec!["make".into()]);
+        st.apply_hook("s1", None, &hook("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {"command": "make"}})), 40);
+        assert_eq!(st.approved("s1", &["make".into()], 50), None);
+    }
+
+    #[test]
+    fn a_nap_of_the_computer_is_not_silence_of_the_agents() {
+        let mut st = store_with_session();
+        st.apply_hook("s1", None, &hook("UserPromptSubmit", json!({"prompt": "go"})), 10);
+        st.apply_hook("s1", None, &agent("SubagentStart", "a1", json!({})), 20);
+        st.apply_hook("s1", None, &hook("Stop", json!({"background_tasks": [task("subagent", "a1", "Survey")]})), 30);
+        let slept = 8 * 3_600_000;
+        st.slept(slept);
+        assert_eq!(st.settle("s1", vec![], false, 40 + slept), (false, None));
+        assert_eq!(st.get("s1").unwrap().bg_agents.len(), 1);
+        // A long command of the agent's is not silence either.
+        assert_eq!(st.settle("s1", vec!["make world".into()], false, 40 + slept + 2 * AGENT_QUIET_MS).1, None);
+        assert_eq!(st.get("s1").unwrap().bg_agents.len(), 1);
     }
 }

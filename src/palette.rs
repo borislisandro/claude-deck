@@ -2,7 +2,7 @@
 //! action in one list, narrowed as you type. It runs in an overlay over the pane you were
 //! in, which is "this session" for the actions that need one.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -67,6 +67,9 @@ pub fn items(state: &Value) -> Vec<Item> {
         out.push(item(format!("Workspace {n}: {name}"), sessions, &["goto-workspace", &n.to_string()]));
     }
     out.push(item("New session…", "pick a project, in a new workspace", &["new", "--near-last", "--pick"]));
+    out.push(item("New session in the same folder", "in a new workspace · shift+f4", &["new", "--near-last"]));
+    out.push(item("Bring a cloud session here…", "one started on your phone or claude.ai/code", &["new", "--near-last", "--pick", "--cloud"]));
+    out.push(item("Talk to Claude", "a new session on what you say · Meta+Space", &["voice"]));
     out.push(item("New session beside this one", "same folder · F5", &["new", "--near-last", "--placement", "vsplit"]));
     out.push(item("New session below this one", "same folder · F6", &["new", "--near-last", "--placement", "hsplit"]));
     out.push(item("Jump to the session waiting longest", "ctrl+shift+space", &["next-waiting"]));
@@ -84,6 +87,10 @@ pub fn items(state: &Value) -> Vec<Item> {
     if let Some(s) = this {
         let sid = s["sid"].as_str().unwrap_or("");
         let project = s["project"].as_str().unwrap_or("this session");
+        // While Claude asks something, what is typed would answer it.
+        if matches!(s["status"].as_str(), Some("working" | "background" | "your_turn")) {
+            out.push(item(format!("Continue {project} on your phone"), "Remote Control: sends /remote-control", &["send", sid, "/remote-control"]));
+        }
         for (n, name, _) in &workspaces {
             out.push(item(format!("Move {project} to workspace {n}"), name.clone(), &["move-to", &n.to_string(), "--sid", sid]));
         }
@@ -172,7 +179,7 @@ pub fn run() -> Result<()> {
 
     let v = proto::call(&Request::State, Duration::from_secs(2))?;
     let all = items(&v);
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init().context("the palette needs a terminal")?;
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
     let mut query = String::new();
     let mut state = ListState::default();
@@ -227,8 +234,23 @@ pub fn run() -> Result<()> {
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     if let Some(argv) = chosen? {
-        // The overlay closes when we exit; the action runs after, on the pane beneath.
-        let _ = detached(&argv);
+        // The overlay closes when we exit; the action runs after, on the pane beneath, and
+        // says so itself if it can't.
+        let argv: Vec<String> = ["act".to_string(), "--".to_string()].into_iter().chain(argv).collect();
+        detached(&argv).context("could not run it")?;
+    }
+    Ok(())
+}
+
+/// `claude-deck act -- <argv>`: run it, and if it fails say why in a notification: the
+/// palette that asked for it is gone.
+pub fn act(argv: &[String]) -> Result<()> {
+    let out = std::process::Command::new(crate::paths::self_exe()).args(argv).stdin(std::process::Stdio::null()).output()?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        let why = why.trim().trim_start_matches("claude-deck: ");
+        let _ = crate::notify::note("That didn't work".into(), if why.is_empty() { argv.join(" ") } else { why.to_string() }).join();
+        anyhow::bail!("{why}");
     }
     Ok(())
 }
@@ -281,6 +303,12 @@ mod tests {
         let mv = all.iter().find(|i| i.label == "Move api to workspace 2").unwrap();
         assert_eq!(mv.argv, vec!["move-to", "2", "--sid", "a"]);
         assert!(all.iter().any(|i| i.label == "Close api" && i.argv == vec!["close", "a"]));
+        let phone = |all: &[Item]| all.iter().find(|i| i.label.contains("on your phone")).map(|i| i.argv.clone());
+        assert_eq!(phone(&all).unwrap(), vec!["send", "a", "/remote-control"]);
+        // Asking you something: it would be typed as the answer.
+        let mut asking = state();
+        asking["near_window"] = json!(4);
+        assert_eq!(phone(&items(&asking)), None);
     }
 
     #[test]

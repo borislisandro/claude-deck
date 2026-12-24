@@ -25,6 +25,7 @@ Rectangle {
         width: Math.min(implicitWidth, chip.width - Kirigami.Units.largeSpacing)
         elide: Text.ElideRight
         text: chip.text
+        textFormat: Text.PlainText
         font: Kirigami.Theme.smallFont
         opacity: 0.85
     }

@@ -50,6 +50,13 @@ test("groupSessions keeps on-screen order and picks each tab's most urgent sessi
     assert.deepEqual(plain(L.groupSessions(undefined)), [])
 })
 
+test("a workspace you named is called that", () => {
+    const sessions = [s("a", "working", { tab: 10, tab_index: 1 }), s("b", "working", { tab: 20, tab_index: 2 }), s("c", "working", { tab: null })]
+    const names = tabs => plain(L.groupSessions(sessions, tabs).map(g => g.name))
+    assert.deepEqual(names([{ id: 10, name: "Games" }, { id: 20 }]), ["Games", "", ""])
+    assert.deepEqual(names(undefined), ["", "", ""], "an older daemon")
+})
+
 test("groupSessions breaks urgency ties by who waited longest", () => {
     const [g] = L.groupSessions([
         s("late", "your_turn", { tab: 1, seen: false, since: 900 }),
@@ -328,6 +335,77 @@ test("usageLines spells the meters out for a tooltip", () => {
     }, now))), ["5-hour (short bar): 77% left, resets in 2h 10m", "Weekly (tall bar): used up, resets in 1d 1h"])
     assert.deepEqual(plain(L.usageLines(L.usageMeters({ seven_day: { used: 10, resets_at: now / 1000 - 1 } }, now))),
         ["5-hour (short bar): not known yet", "Weekly (tall bar): 100% left"])
+})
+
+test("syncKeys moves, adds and drops rows without touching the rest", () => {
+    const rows = [], calls = []
+    const model = {
+        get count() { return rows.length },
+        get: i => rows[i],
+        remove: i => { calls.push("remove " + rows[i].key); rows.splice(i, 1) },
+        insert: (i, r) => { calls.push("insert " + r.key); rows.splice(i, 0, r) },
+        move: (from, to) => { calls.push("move " + rows[from].key); rows.splice(to, 0, rows.splice(from, 1)[0]) },
+    }
+    const sync = (...keys) => { calls.length = 0; L.syncKeys(model, keys); assert.deepEqual(rows.map(r => r.key), [...new Set(keys.map(String))]) }
+    sync("a", "b", "c")
+    sync("a", "b", "c")
+    assert.deepEqual(calls, [])
+    sync("c", "a", "b")
+    assert.deepEqual(calls, ["move c"])
+    sync("a", "x", "b")
+    assert.deepEqual(calls, ["remove c", "insert x"])
+    sync(1, 2, 1)
+    sync()
+})
+
+test("safeMarkdown leaves nothing to load, and copying gives the text back", () => {
+    const text = "![a](http://x/y.png) `Vec<String>` <img src=x> </div> <https://ok.org> a < b"
+    const safe = L.safeMarkdown(text)
+    assert.ok(!/!\[|<img|<\/|<S/.test(safe), safe)
+    assert.ok(safe.includes("<https://ok.org> a < b"))
+    assert.equal(L.copied(safe), text)
+    assert.deepEqual(["https://a", "mailto:a@b", "file:///etc", "javascript:x"].map(L.isWebLink), [true, true, false, false])
+})
+
+test("binWord takes a path as you would type it", () => {
+    assert.equal(L.binWord(""), '"$HOME/.local/bin/claude-deck"')
+    assert.equal(L.binWord("~/my bin/deck"), "\"$HOME\"/'my bin/deck'")
+    assert.equal(L.binWord("/opt/$x"), "'/opt/$x'")
+})
+
+test("a failed command says why, unless nobody asked for it", () => {
+    assert.equal(L.problemOf(0, "noise"), "")
+    assert.equal(L.problemOf(1, "\nclaude-deck: no such tab\nmore"), "no such tab")
+    assert.match(L.problemOf(127, ""), /could not be run/)
+    assert.ok(L.isQuiet("watch --once") && L.isQuiet("peek 'x'") && !L.isQuiet("close 'x' --force"))
+})
+
+test("a fullscreen app has you until you leave its screen's view", () => {
+    const t = (o) => ({ deck: false, active: false, fullscreen: false, minimized: false, here: true, screen: "1", ...o })
+    const game = t({ fullscreen: true })
+    assert.ok(L.inFullscreen([{ ...game, active: true }]))
+    assert.ok(L.inFullscreen([game]), "a panel popup has the keyboard")
+    assert.ok(L.inFullscreen([game, t({ active: true, screen: "2" })]), "a window on the other screen")
+    assert.ok(!L.inFullscreen([game, t({ active: true })]), "one over it")
+    assert.ok(!L.inFullscreen([{ ...game, minimized: true }]))
+    assert.ok(!L.inFullscreen([{ ...game, here: false }, t({ active: true, screen: "2" })]), "another desktop")
+    assert.ok(!L.inFullscreen([{ ...game, deck: true }]))
+})
+
+test("the first widget leads, and the next one takes over from it", () => {
+    const a = L.enlist(), b = L.enlist()
+    assert.deepEqual([L.isLead(a), L.isLead(b)], [true, false])
+    L.retire(a)
+    assert.ok(L.isLead(b))
+    L.retire(b)
+})
+
+test("a limit that reset shows as full, with no time to wait for", () => {
+    const now = 1_000_000_000
+    // What the daemon says once the 5-hour window is over and nothing new was reported.
+    const m = plain(L.usageMeters({ five_hour: { used: 0, ended: true, reset_at: now / 1000 - 9 }, seven_day: { used: 41, resets_at: now / 1000 + 7200 } }, now))
+    assert.deepEqual([m[0].known, m[0].left, m[0].resetsIn, m[0].level], [true, 100, 0, "ok"])
+    assert.deepEqual(plain(L.usageLines(m)), ["5-hour (short bar): 100% left", "Weekly (tall bar): 59% left, resets in 2h 0m"])
 })
 
 test("usageMeters shows what is left of each limit", () => {

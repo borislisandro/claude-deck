@@ -2,6 +2,8 @@
 name = "claude-deck"
 version = "0.1.0"
 edition = "2024"
+# notify-rust and uuid need it, and so does the code (is_multiple_of).
+rust-version = "1.89"
 
 [dependencies]
 anyhow = "1.0.104"

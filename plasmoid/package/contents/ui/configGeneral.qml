@@ -26,7 +26,7 @@ KCM.SimpleKCM {
 
     // The voice model lives in claude-deck's own config file, not the widget's: it is
     // read when the page opens and written as soon as you pick one.
-    readonly property string bin: binaryPath.text.length > 0 ? Logic.shellQuote(binaryPath.text) : "\"$HOME/.local/bin/claude-deck\""
+    readonly property string bin: Logic.binWord(binaryPath.text)
     readonly property var voiceModels: [
         { value: "sonnet", label: i18n("Sonnet") },
         { value: "opus", label: i18n("Opus") },

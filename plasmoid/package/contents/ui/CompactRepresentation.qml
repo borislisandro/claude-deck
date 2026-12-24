@@ -13,6 +13,7 @@
  * Whenever the pill shows that one critter (closed, no sessions yet, or collapsed),
  * clicking it opens the deck. The popup opens from its own small button at one end
  * of the pill, so a click that just misses a critter never opens it by surprise.
+ * On a vertical panel the same things stand in a column, without wait times.
  */
 import QtQuick
 import QtQuick.Layouts
@@ -33,14 +34,17 @@ Item {
     readonly property bool shown: running || deckRoot.showIdle
     readonly property var sessions: running ? deckRoot.sessions : []
     readonly property var groups: running ? deckRoot.groups : []
+    readonly property bool vertical: Plasmoid.formFactor === PlasmaCore.Types.Vertical
+    /// The panel's thickness. (A vertical one's height is its length.)
+    readonly property real thickness: vertical ? width : height
     /// Critter pixel size: whole pixels, as large as the pill allows.
-    readonly property int px: Math.max(2, Math.floor(height * 0.84 / 11))
+    readonly property int px: Math.max(2, Math.floor(thickness * 0.84 / 11))
     readonly property real glyph: px * 8
     readonly property real pad: Math.round(px * 4)
     /// How wide the island may get: a share of its screen's width (0: no cap), and
     /// never more than its panel has left over once the other widgets have theirs.
     /// Not for a vertical panel, where the length isn't what runs out.
-    readonly property real budget: Plasmoid.formFactor === PlasmaCore.Types.Vertical ? 0
+    readonly property real budget: vertical ? 0
         : Logic.islandBudget(Screen.width * Plasmoid.configuration.maxScreenShare / 100, panelRoom)
 
     /// The panel's row of widgets (its GridLayout) and the island's own slot in it,
@@ -83,7 +87,8 @@ Item {
         return Logic.panelRoom(length, panelLayout.columnSpacing, others, margins(panelSlot))
     }
     /// "sessions" | "sessions-lean" | "tabs" | "lights" | "counts"
-    readonly property string mode: Logic.islandMode({
+    readonly property string mode: vertical ? (sessions.length > Plasmoid.configuration.collapseAfter ? "counts" : "sessions-lean")
+        : Logic.islandMode({
         sessions: sessions,
         groups: groups,
         px: px,
@@ -108,10 +113,15 @@ Item {
     // Follows the pill, which animates its own width: animating this too would chase
     // a moving target and lag behind it.
     readonly property real wantedWidth: shown ? pill.width + Kirigami.Units.smallSpacing : 0
-    Layout.minimumWidth: wantedWidth
-    Layout.preferredWidth: wantedWidth
-    Layout.maximumWidth: wantedWidth
-    Layout.fillHeight: true
+    readonly property real wantedHeight: shown ? pill.height + Kirigami.Units.smallSpacing : 0
+    Layout.minimumWidth: vertical ? -1 : wantedWidth
+    Layout.preferredWidth: vertical ? -1 : wantedWidth
+    Layout.maximumWidth: vertical ? Infinity : wantedWidth
+    Layout.minimumHeight: vertical ? wantedHeight : -1
+    Layout.preferredHeight: vertical ? wantedHeight : -1
+    Layout.maximumHeight: vertical ? wantedHeight : Infinity
+    Layout.fillWidth: vertical
+    Layout.fillHeight: !vertical
 
     // A long wait time, in SessionIcon's time label font: the room one may need.
     TextMetrics {
@@ -147,9 +157,10 @@ Item {
         id: pill
         visible: compact.shown
         anchors.centerIn: parent
-        height: Math.min(compact.height, Math.max(Math.round(compact.height * 0.74), compact.px * 11 + 4))
-        width: content.implicitWidth + compact.pad * 2
-        radius: height / 2
+        readonly property real across: Math.min(compact.thickness, Math.max(Math.round(compact.thickness * 0.74), compact.px * 11 + 4))
+        height: compact.vertical ? content.implicitHeight + compact.pad * 2 : across
+        width: compact.vertical ? across : content.implicitWidth + compact.pad * 2
+        radius: across / 2
         // The critters re-lay out at once while the pill widens to fit them: kept
         // inside it, they never spill over the panel's other widgets meanwhile.
         clip: true
@@ -163,6 +174,7 @@ Item {
         Behavior on border.color { Tint {} }
         Behavior on color { Tint {} }
         Behavior on width { Glide {} }
+        Behavior on height { enabled: compact.vertical; Glide {} }
 
         // A slow glow across the pill while anything waits unseen, on the lights' beat
         // (StatusDot): one swell every two. Off with Plasma's animations; the border
@@ -175,17 +187,20 @@ Item {
             visible: glow.running
             SequentialAnimation on opacity {
                 id: glow
-                running: compact.deckRoot.unseen > 0 && Kirigami.Units.longDuration > 1
+                running: compact.deckRoot.glowing && Kirigami.Units.longDuration > 1
                 loops: Animation.Infinite
                 NumberAnimation { from: 0; to: 0.16; duration: 1200; easing.type: Easing.InOutSine }
                 NumberAnimation { from: 0.16; to: 0; duration: 1200; easing.type: Easing.InOutSine }
             }
         }
 
-        RowLayout {
+        GridLayout {
             id: content
             anchors.centerIn: parent
-            spacing: Logic.islandGap(compact.px, compact.mode !== "sessions")
+            readonly property real spacing: Logic.islandGap(compact.px, compact.mode !== "sessions")
+            columns: compact.vertical ? 1 : -1
+            columnSpacing: spacing
+            rowSpacing: spacing
 
             MenuButton {
                 id: menuLeft
@@ -195,7 +210,8 @@ Item {
                 outerPad: compact.pad + Kirigami.Units.smallSpacing
                 innerPad: content.spacing / 2
                 onLeft: true
-                Layout.alignment: Qt.AlignVCenter
+                vertical: compact.vertical
+                Layout.alignment: Qt.AlignCenter
             }
 
             // One critter for the whole deck: closed (Claude naps), open with no
@@ -211,20 +227,23 @@ Item {
                     : compact.sessions.length === 0 ? "idle"
                     : ((compact.deckRoot.deck.counts || {}).working > 0 ? "running" : "resting")
                 body: Plasmoid.configuration.claudeColoredGlyph ? "#d97757" : Kirigami.Theme.textColor
-                animated: Plasmoid.configuration.spinWhileWorking
+                // Closed, it sleeps without stirring: nothing on the panel redraws.
+                animated: Plasmoid.configuration.spinWhileWorking && (compact.running || compact.deckRoot.listening)
                 opacity: compact.running || compact.deckRoot.listening || loneMouse.containsMouse ? 1 : 0.7
                 Behavior on opacity { Glide { quick: true } }
-                Layout.alignment: Qt.AlignVCenter
+                Layout.alignment: Qt.AlignCenter
 
                 MouseArea {
                     id: loneMouse
                     anchors.fill: parent
                     // Out to the pill's end on its open side, halfway to its neighbour
                     // (the popup button's own area takes the other half).
-                    anchors.leftMargin: -(compact.menuOnLeft ? content.spacing / 2 : compact.pad)
-                    anchors.rightMargin: -(compact.menuOnLeft && !compact.collapsed ? compact.pad : content.spacing / 2)
-                    anchors.topMargin: -compact.height
-                    anchors.bottomMargin: -compact.height
+                    readonly property real before: -(compact.menuOnLeft ? content.spacing / 2 : compact.pad)
+                    readonly property real after: -(compact.menuOnLeft && !compact.collapsed ? compact.pad : content.spacing / 2)
+                    anchors.leftMargin: compact.vertical ? -compact.width : before
+                    anchors.rightMargin: compact.vertical ? -compact.width : after
+                    anchors.topMargin: compact.vertical ? before : -compact.height
+                    anchors.bottomMargin: compact.vertical ? after : -compact.height
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     acceptedButtons: Qt.LeftButton | Qt.MiddleButton
@@ -249,9 +268,9 @@ Item {
                     deckRoot: compact.deckRoot
                     px: compact.px
                     allowTime: compact.mode === "sessions"
-                    hitPadX: content.spacing / 2
-                    hitPadY: compact.height
-                    Layout.alignment: Qt.AlignVCenter
+                    hitPadX: compact.vertical ? compact.width : content.spacing / 2
+                    hitPadY: compact.vertical ? content.spacing / 2 : compact.height
+                    Layout.alignment: Qt.AlignCenter
                 }
             }
 
@@ -268,12 +287,13 @@ Item {
                     session: group ? group.top : compact.deckRoot.noSession
                     groupSessions: group ? group.sessions : []
                     tabIndex: group ? group.tabIndex : 0
+                    tabName: group ? group.name : ""
                     deckRoot: compact.deckRoot
                     px: compact.px
                     allowTime: false
-                    hitPadX: content.spacing / 2
-                    hitPadY: compact.height
-                    Layout.alignment: Qt.AlignVCenter
+                    hitPadX: compact.vertical ? compact.width : content.spacing / 2
+                    hitPadY: compact.vertical ? content.spacing / 2 : compact.height
+                    Layout.alignment: Qt.AlignCenter
                 }
             }
 
@@ -282,7 +302,7 @@ Item {
             Row {
                 visible: compact.mode === "lights"
                 spacing: Logic.tabGap(compact.px)
-                Layout.alignment: Qt.AlignVCenter
+                Layout.alignment: Qt.AlignCenter
                 Repeater {
                     model: compact.mode === "lights" ? compact.groups.length : 0
                     delegate: Row {
@@ -340,7 +360,8 @@ Item {
                 outerPad: compact.pad + Kirigami.Units.smallSpacing
                 innerPad: content.spacing / 2
                 onLeft: false
-                Layout.alignment: Qt.AlignVCenter
+                vertical: compact.vertical
+                Layout.alignment: Qt.AlignCenter
             }
         }
     }

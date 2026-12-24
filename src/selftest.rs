@@ -112,8 +112,10 @@ fn wayland_display() -> Option<String> {
 }
 
 fn start() -> Result<Sandbox> {
-    let dir = PathBuf::from("/tmp").join(format!("cdk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // Short: a socket's path has little room. Ours alone: kitty runs code from it, so one
+    // somebody else made is never used.
+    let dir = PathBuf::from("/tmp").join(format!("cdk-{}-{:x}", std::process::id(), crate::now_ms() & 0xff_ffff));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir).with_context(|| format!("make {}", dir.display()))?;
     let rt = dir.join("rt");
     std::fs::create_dir_all(rt.join("claude-deck"))?;
     let mut sb = Sandbox { dir, kitty: None };

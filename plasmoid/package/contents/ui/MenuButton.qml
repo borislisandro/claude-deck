@@ -22,6 +22,8 @@ PlasmaCore.ToolTipArea {
     property real innerPad: 0
     /// Which end of the pill this button sits at (the divider faces the critters).
     property bool onLeft: false
+    /// On a vertical panel: the pill's ends are its top and its bottom.
+    property bool vertical: false
 
     readonly property bool hot: mouse.containsMouse
     readonly property bool open: deckRoot.expanded
@@ -122,10 +124,13 @@ PlasmaCore.ToolTipArea {
     MouseArea {
         id: mouse
         anchors.fill: parent
-        anchors.leftMargin: -(button.onLeft ? button.outerPad : button.innerPad)
-        anchors.rightMargin: -(button.onLeft ? button.innerPad : button.outerPad)
-        anchors.topMargin: -button.px * 10
-        anchors.bottomMargin: -button.px * 10
+        readonly property real before: -(button.onLeft ? button.outerPad : button.innerPad)
+        readonly property real after: -(button.onLeft ? button.innerPad : button.outerPad)
+        readonly property real across: -button.px * 10
+        anchors.leftMargin: button.vertical ? across : before
+        anchors.rightMargin: button.vertical ? across : after
+        anchors.topMargin: button.vertical ? before : across
+        anchors.bottomMargin: button.vertical ? after : across
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         // The popup closes itself when the press takes focus away, so decide on press.

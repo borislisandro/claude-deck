@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell, oneshot};
 
@@ -22,19 +23,34 @@ pub enum Mode {
     Toggle,
 }
 
-fn script(mode: Mode) -> String {
+/// Finds the deck's window. There can be several (a workspace popped out into its own):
+/// `title` says which, as part of its caption; without one, or when none matches, the
+/// topmost.
+fn find_deck(title: Option<&str>) -> String {
+    let title = serde_json::to_string(title.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"const list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+    const isDeck = w => w.resourceClass == "{APP_ID}" || w.resourceName == "{APP_ID}";
+    const order = workspace.stackingOrder || list;
+    const decks = list.filter(isDeck).sort((a, b) => order.indexOf(b) - order.indexOf(a));
+    const title = {title};
+    const named = title ? decks.filter(w => String(w.caption).indexOf(title) >= 0) : [];
+"#
+    )
+}
+
+fn script(mode: Mode, title: Option<&str>) -> String {
     let action = match mode {
         Mode::Activate => "w.minimized = false; workspace.activeWindow = w;",
         Mode::Toggle => "if (workspace.activeWindow === w && !w.minimized) { w.minimized = true; } else { w.minimized = false; workspace.activeWindow = w; }",
     };
+    let find = find_deck(title);
     format!(
         r#"(function () {{
-    const list = workspace.windowList ? workspace.windowList() : workspace.clientList();
-    for (const w of list) {{
-        if (w.resourceClass == "{APP_ID}" || w.resourceName == "{APP_ID}") {{
-            {action}
-            return;
-        }}
+    {find}
+    const w = named[0] || decks.find(d => d === workspace.activeWindow) || decks.find(d => !d.minimized) || decks[0];
+    if (w) {{
+        {action}
     }}
 }})();
 "#
@@ -44,7 +60,7 @@ fn script(mode: Mode) -> String {
 async fn gdbus(args: &[&str]) -> Result<String> {
     // A hung KWin would otherwise hold each call (and the lock around it) for D-Bus's 25 s.
     let out = Command::new("gdbus")
-        .args(["call", "--session", "--timeout", "3"])
+        .args(["call", "--session", "--timeout", "2"])
         .args(args)
         .output()
         .await
@@ -55,13 +71,15 @@ async fn gdbus(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-pub async fn window(mode: Mode) -> Result<()> {
-    run(script(mode)).await
+/// `title`: which of the deck's windows, when there are several (see `find_deck`).
+pub async fn window(mode: Mode, title: Option<&str>) -> Result<()> {
+    // In the order they were asked for.
+    let _guard = LOCK.lock().await;
+    run(script(mode, title)).await
 }
 
-/// Load, run and unload a one-off KWin script.
+/// Load and run a one-off KWin script; it is unloaded a moment later.
 async fn run(js: String) -> Result<()> {
-    let _guard = LOCK.lock().await;
     let name = format!("claude-deck-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
     let path = paths::runtime_dir().join(format!("{name}.js"));
     tokio::fs::write(&path, js).await?;
@@ -71,6 +89,7 @@ async fn run(js: String) -> Result<()> {
         "--method", "org.kde.kwin.Scripting.loadScript", &path_s, &name,
     ])
     .await;
+    let is_loaded = loaded.is_ok();
     let result = async {
         let out = loaded?;
         // "(3,)" -> 3
@@ -86,10 +105,14 @@ async fn run(js: String) -> Result<()> {
         Ok(())
     }
     .await;
-    // Give the script a moment to run before unloading it.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let _ = gdbus(&["--dest", "org.kde.KWin", "--object-path", "/Scripting", "--method", "org.kde.kwin.Scripting.unloadScript", &name]).await;
-    let _ = tokio::fs::remove_file(&path).await;
+    tokio::spawn(async move {
+        if is_loaded {
+            // Give the script a moment to run before unloading it.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = gdbus(&["--dest", "org.kde.KWin", "--object-path", "/Scripting", "--method", "org.kde.kwin.Scripting.unloadScript", &name]).await;
+        }
+        let _ = tokio::fs::remove_file(&path).await;
+    });
     result
 }
 
@@ -119,20 +142,19 @@ async fn bus() -> Result<&'static zbus::Connection> {
 }
 
 /// The script behind `deck_shown`. Covered means one window over the deck hides at
-/// least half of it (panels, notifications and the like don't count).
-fn shown_script(bus: &str, token: &str) -> String {
+/// least half of it (panels, notifications and the like don't count). With several deck
+/// windows and no telling which one is meant, all of them must be in view.
+fn shown_script(bus: &str, token: &str, title: Option<&str>) -> String {
+    let find = find_deck(title);
     format!(
         r#"(function () {{
-    const list = workspace.windowList ? workspace.windowList() : workspace.clientList();
-    const isDeck = w => w.resourceClass == "{APP_ID}" || w.resourceName == "{APP_ID}";
+    {find}
     const desk = workspace.currentDesktop;
     const here = w => (w.onAllDesktops || (w.desktops ? w.desktops.indexOf(desk) >= 0 : (w.desktop == desk || w.desktop == -1)))
         && (!w.activities || w.activities.length == 0 || w.activities.indexOf(workspace.currentActivity) >= 0);
-    let shown = false;
-    const deck = list.find(isDeck);
-    if (deck && !deck.minimized && here(deck)) {{
+    const inView = deck => {{
+        if (deck.minimized || !here(deck)) return false;
         const g = deck.frameGeometry;
-        const order = workspace.stackingOrder;
         const at = order.indexOf(deck);
         let hidden = 0;
         for (const w of order.slice(at + 1)) {{
@@ -142,29 +164,66 @@ fn shown_script(bus: &str, token: &str) -> String {
             const dy = Math.min(g.y + g.height, o.y + o.height) - Math.max(g.y, o.y);
             if (dx > 0 && dy > 0) hidden = Math.max(hidden, dx * dy);
         }}
-        shown = at >= 0 && g.width * g.height > 0 && hidden < g.width * g.height / 2;
-    }}
+        return at >= 0 && g.width * g.height > 0 && hidden < g.width * g.height / 2;
+    }};
+    const meant = named.length == 1 ? named : decks;
+    const shown = meant.length > 0 && meant.every(inView);
     callDBus("{bus}", "/claudedeck", "org.claudedeck.Reports", "DeckShown", "{token}", shown);
 }})();
 "#
     )
 }
 
-/// Whether the deck window is in front of you: on the current desktop and activity, not
-/// minimized, and not mostly covered by another window. None: KWin didn't say.
-pub async fn deck_shown() -> Option<bool> {
+/// The longest a notification waits for KWin to say whether the deck is in view.
+const SHOWN_WAIT: Duration = Duration::from_millis(1200);
+/// KWin's last answer, by the window asked about, and when it gave it.
+type Answer = Option<(Option<String>, Instant, Option<bool>)>;
+static SHOWN: Mutex<Answer> = Mutex::const_new(None);
+
+/// Whether the deck window (the one titled `title`, if there are several) is in front of you:
+/// on the current desktop and activity, not minimized, and not mostly covered by another
+/// window. None: KWin didn't say. Several sessions finishing at once share one answer, so a
+/// KWin that hangs holds them all up once, not one after another.
+pub async fn deck_shown(title: Option<&str>) -> Option<bool> {
+    let mut last = SHOWN.lock().await;
+    if let Some((about, at, answer)) = &*last {
+        if about.as_deref() == title && at.elapsed() < Duration::from_millis(500) {
+            return *answer;
+        }
+    }
+    let answer = tokio::time::timeout(SHOWN_WAIT, ask_shown(title)).await.ok().flatten();
+    *last = Some((title.map(String::from), Instant::now(), answer));
+    answer
+}
+
+async fn ask_shown(title: Option<&str>) -> Option<bool> {
     let conn = bus().await.ok()?;
     let name = conn.unique_name()?.to_string();
     let token = format!("t{}", SEQ.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = oneshot::channel();
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(token.clone(), tx);
-    let ran = run(shown_script(&name, &token)).await;
-    let answer = match ran {
-        Ok(()) => tokio::time::timeout(std::time::Duration::from_millis(1500), rx).await.ok().and_then(Result::ok),
-        Err(_) => None,
+    let js = shown_script(&name, &token, title);
+    // On its own, so that giving up on the answer still unloads the script.
+    tokio::spawn(async move {
+        let ran = run(js).await;
+        if ran.is_ok() {
+            tokio::time::sleep(SHOWN_WAIT).await;
+        }
+        // Not going to be answered any more (dropping it says so).
+        WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&token);
+    });
+    rx.await.ok()
+}
+
+/// Whether the screen is locked: whatever it shows, nobody is looking. No answer: no.
+pub async fn screen_locked() -> bool {
+    let ask = async {
+        let conn = bus().await.ok()?;
+        let name = Some("org.freedesktop.ScreenSaver");
+        let reply = conn.call_method(name, "/org/freedesktop/ScreenSaver", name, "GetActive", &()).await.ok()?;
+        reply.body().deserialize::<bool>().ok()
     };
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&token);
-    answer
+    tokio::time::timeout(Duration::from_secs(1), ask).await.ok().flatten().unwrap_or(false)
 }
 
 /// The task-manager hover effect: every other window fades so `uuid` shows.
@@ -182,4 +241,17 @@ pub async fn highlight(uuids: &[String]) -> Result<()> {
     ])
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_cannot_break_out_of_the_script() {
+        let js = script(Mode::Activate, Some("say \"hi\"; }\nworkspace.x()"));
+        assert!(js.contains(r#"const title = "say \"hi\"; }\nworkspace.x()";"#), "{js}");
+        assert!(script(Mode::Toggle, None).contains(r#"const title = "";"#));
+        assert!(shown_script(":1.2", "t1", None).contains(r#""DeckShown", "t1", shown"#));
+    }
 }

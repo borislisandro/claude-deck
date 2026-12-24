@@ -66,7 +66,10 @@ Rectangle {
                 opacity: 0.7
             }
             PlasmaComponents3.Label {
-                text: map.group ? i18n("Tab %1", map.group.tabIndex) : ""
+                text: map.group ? map.group.name || i18n("Tab %1", map.group.tabIndex) : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                Layout.maximumWidth: map.width / 3
                 font.weight: Font.DemiBold
                 opacity: 0.6
             }
@@ -76,6 +79,7 @@ Rectangle {
                 text: map.aimed
                     ? i18n("Put %1 %2 %3", area.nameOf(map.dragged), map.sideWord, area.nameOf(map.hitSession))
                     : i18n("Point at a side of a pane to put %1 there", area.nameOf(map.dragged))
+                textFormat: Text.PlainText
                 font.bold: map.aimed
             }
         }

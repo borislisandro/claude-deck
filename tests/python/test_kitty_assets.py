@@ -27,6 +27,8 @@ def _install_kitty_stubs():
     boss_mod.get_boss = lambda: _boss_holder['boss']
     fdt = types.ModuleType('kitty.fast_data_types')
     fdt.timers = []
+    fdt.focused_os_window = 0
+    fdt.current_focused_os_window_id = lambda: fdt.focused_os_window
     fdt.add_timer = lambda fn, interval, repeat: fdt.timers.append((fn, interval, repeat))
     layout = types.ModuleType('kitty.layout')
     splits = types.ModuleType('kitty.layout.splits')
@@ -142,6 +144,9 @@ class Tab:
     def make_active(self):
         self.tm.active_tab = self
 
+    def set_title(self, title):
+        self.name = title or ''
+
 
 class TabManager:
     def __init__(self, tabs, os_window_id=1):
@@ -183,8 +188,9 @@ class Boss:
     def tab_for_id(self, tid):
         return next((t for t in self.all_tabs if t.id == tid), None)
 
-    def _move_window_to(self, window, target_tab_id):
+    def _move_window_to(self, window, target_tab_id, target_os_window_id=None):
         self.moves.append((window.id, target_tab_id))
+        self.moved_into = target_os_window_id
         src = window.tab
         src.wins.remove(window)
         if target_tab_id == 'new':
@@ -265,6 +271,12 @@ class KittenTest(unittest.TestCase):
         self.assertEqual(kitten(boss, 'place', 2, 'tab'), 'ok')
         self.assertEqual(boss.moves, [(2, 'new')])
 
+    def test_a_popped_out_pane_stays_in_its_window(self):
+        boss, t1, t2 = two_tabs()
+        t1.wins[1].os_window_id = 7
+        kitten(boss, 'place', 2, 'tab')
+        self.assertEqual(boss.moved_into, 7)
+
     def test_place_beside_another_pane(self):
         boss, t1, t2 = two_tabs()
         t2.current_layout = Layout('tall')
@@ -303,6 +315,17 @@ class KittenTest(unittest.TestCase):
             w.geometry = Geo(0, 0, 100, 100)
         panes = json.loads(kitten(boss, 'panes'))[0]['panes']
         self.assertEqual([(p['x'], p['w']) for p in panes], [(0, 0.5), (0.5, 0.5)])
+
+    def test_rename_names_a_tab_by_its_id_or_a_pane_in_it(self):
+        boss, t1, t2 = two_tabs()
+        self.assertEqual(kitten(boss, 'rename', 'tab', t1.id, json.dumps('-- C:\\new "é"')), 'ok')
+        self.assertEqual(t1.name, '-- C:\\new "é"')
+        self.assertEqual(kitten(boss, 'rename', 'window', t2.wins[0].id, json.dumps('Games')), 'ok')
+        self.assertEqual(t2.name, 'Games')
+        self.assertEqual(kitten(boss, 'rename', 'tab', t1.id, json.dumps('')), 'ok')
+        self.assertEqual(t1.name, '', 'back to its own')
+        self.assertEqual(kitten(boss, 'rename', 'tab', 999, json.dumps('x')), 'missing')
+        self.assertEqual(kitten(boss, 'rename', 'window', 999, json.dumps('x')), 'missing')
 
     def test_untile_one_tab(self):
         boss, t1, t2 = two_tabs()
@@ -352,7 +375,12 @@ class KittenTest(unittest.TestCase):
         self.assertEqual(boss.closed, [1], 'Esc keeps it')
         cb(True, *args)
         self.assertEqual(boss.closed, [1, 2])
+        kitten(boss, 'close', 1, 'waiting', '#1 api')
+        self.assertIn('waiting for your answer in session #1 api', boss.confirms[-1][0])
+        # In another workspace: the question is shown, not left where nobody looks.
+        self.assertIs(boss.active_tab_manager.active_tab, t1)
         kitten(boss, 'close', 3, 'ask')
+        self.assertIs(boss.active_tab_manager.active_tab, t2)
         self.assertTrue(boss.confirms[-1][0].startswith('Close this pane?'))
         self.assertEqual(kitten(boss, 'close', 42, 'idle'), 'missing')
 
@@ -661,8 +689,10 @@ class WatcherTest(unittest.TestCase):
     def test_focus_and_close_messages_match_the_daemon_protocol(self):
         # src/proto.rs has the matching test for the Rust side.
         boss, t1, _ = two_tabs()
-        watcher.on_focus_change(boss, t1.wins[0], {'focused': True})
-        watcher.on_focus_change(boss, t1.wins[0], {})
+        FocusTest.keyboard_on(boss, t1.wins[0])
+        watcher._send_focus(boss)
+        FocusTest.keyboard_on(boss, None)
+        watcher._send_focus(boss)
         watcher.on_close(boss, t1.wins[1], {})
         got = self.daemon.wait(3)
         self.assertIn({'op': 'focus', 'kitty_window': 1, 'focused': True}, got)
@@ -695,6 +725,10 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(got[1]['titles']['6'], 'Fix the login')
         time.sleep(0.1)
         self.assertEqual(len(self.daemon.lines), 2)
+        # So is a workspace's name.
+        t2.name = 'Games'
+        watcher.on_tab_bar_dirty(boss, None, {})
+        self.assertEqual(self.daemon.wait(3)[2]['tabs'][1], {'id': 2, 'windows': [4], 'rails': [], 'name': 'Games'})
 
     def test_an_order_the_daemon_missed_is_sent_again(self):
         boss, _, _ = two_tabs()
@@ -790,6 +824,67 @@ class WatcherRailTest(unittest.TestCase):
             watcher._launch_rail = real
             fast_data_types.timers.clear()
 
+    def test_a_rail_opened_in_a_background_tab_leaves_its_pane_active(self):
+        boss, t1, t2 = two_tabs()
+        launch_mod = types.ModuleType('kitty.launch')
+        launch_mod.parse_launch_args = lambda args: types.SimpleNamespace(opts=args, args=[])
+
+        def launch(boss, opts, args, target_tab=None):
+            # As kitty does: --keep-focus is about the tab on screen, not this one.
+            rail = Window(9, rail=True)
+            rail.tab = target_tab
+            target_tab.wins.append(rail)
+            target_tab.active_window = rail
+            return rail
+
+        launch_mod.launch = launch
+        real = sys.modules.get('kitty.launch')
+        sys.modules['kitty.launch'] = launch_mod
+        try:
+            self.assertEqual(watcher._launch_rail(boss, t2).id, 9)
+        finally:
+            sys.modules.pop('kitty.launch')
+            if real is not None:
+                sys.modules['kitty.launch'] = real
+        self.assertEqual(t2.active_window.id, 3)
+
+    def test_what_lies_over_a_pane_is_no_pane(self):
+        boss, t1, _ = two_tabs()
+        overlay = Window(50, Geo(0, 0, 50, 100))
+        overlay.tab = t1
+        t1.wins.append(overlay)
+        t1.windows.iter_all_layoutable_groups = lambda: [Group(1), Group(2)]
+        self.assertEqual(watcher._tabs(boss)[0]['windows'], [1, 2])
+
+    def test_zooming_keeps_the_order(self):
+        a, b, c = Window(1, Geo(50, 0, 100, 100)), Window(2, Geo(0, 50, 50, 100)), Window(3, Geo(0, 0, 50, 50))
+        t = Tab(10, [a, b, c])
+        boss = Boss(TabManager([t]))
+        self.assertEqual(watcher._order(boss), [3, 1, 2])
+        t.current_layout = Layout('stack')
+        for w in t.wins:
+            w.geometry = Geo(0, 0, 100, 100)
+        self.assertEqual(watcher._order(boss), [3, 1, 2])
+
+    def test_a_new_daemon_is_told_at_once(self):
+        a = Listener(watcher._SOCK)
+        watcher._new_daemon()
+        self.assertFalse(watcher._new_daemon())
+        a.close()
+        if os.path.exists(watcher._SOCK):
+            os.unlink(watcher._SOCK)
+        self.assertFalse(watcher._new_daemon(), 'nobody there')
+        b = Listener(watcher._SOCK)
+        self.addCleanup(b.close)
+        self.assertTrue(watcher._new_daemon())
+        self.assertFalse(watcher._new_daemon())
+
+    def test_the_picker_is_told_from_a_shell(self):
+        boss, _, t2 = two_tabs()
+        self.assertNotIn('pickers', watcher._tabs(boss)[1])
+        t2.wins[0].user_vars = {'deck_pick': '1'}
+        self.assertEqual(watcher._tabs(boss)[1]['pickers'], [3])
+
     def test_a_rail_that_keeps_dying_is_not_relaunched_forever(self):
         now = 1000.0
         for i in range(watcher.RAIL_TRIES):
@@ -798,6 +893,61 @@ class WatcherRailTest(unittest.TestCase):
         self.assertFalse(watcher._rail_allowed(10, now + 5))
         self.assertTrue(watcher._rail_allowed(20, now + 5), 'other tabs are not held back')
         self.assertTrue(watcher._rail_allowed(10, now + watcher.RAIL_WINDOW + 10), 'and it tries again later')
+
+
+class FocusTest(unittest.TestCase):
+    """What the daemon is told about where you are."""
+
+    def setUp(self):
+        self.fdt = sys.modules['kitty.fast_data_types']
+        self.fdt.timers.clear()
+        watcher._focus.update(win=None, queued=False)
+        self.sent = []
+        self.real_send, watcher._send = watcher._send, lambda msg: self.sent.append(msg) or True
+        self.boss, self.t1, self.t2 = two_tabs()
+
+    def tearDown(self):
+        watcher._send = self.real_send
+        watcher._focus.update(win=None, queued=False)
+        self.fdt.focused_os_window = 0
+        self.fdt.timers.clear()
+
+    @staticmethod
+    def keyboard_on(boss, window):
+        """`window` is its OS window's active one, which has the keyboard (None: another app)."""
+        fdt = sys.modules['kitty.fast_data_types']
+        fdt.focused_os_window = 1 if window else 0
+        boss.os_window_map = {1: types.SimpleNamespace(active_window=window)}
+
+    def run_timers(self):
+        timers, self.fdt.timers[:] = list(self.fdt.timers), []
+        for fn, _, _ in timers:
+            fn(0)
+
+    def test_a_pane_becoming_active_in_a_minimized_deck_is_not_you_looking(self):
+        self.keyboard_on(self.boss, None)
+        # kitty says "focused" whenever a pane becomes its tab's active one.
+        watcher.on_focus_change(self.boss, self.t1.wins[0], {'focused': True})
+        self.run_timers()
+        self.assertEqual(self.sent, [])
+
+    def test_a_focus_kitty_kept_quiet_about_is_noticed_at_the_next_tick(self):
+        self.keyboard_on(self.boss, self.t1.wins[1])
+        watcher._send_focus(self.boss)
+        self.assertEqual(self.sent, [{'op': 'focus', 'kitty_window': 2, 'focused': True}])
+        watcher._send_focus(self.boss)
+        self.assertEqual(len(self.sent), 1, 'said once')
+        watcher._send_focus(self.boss, again=True)
+        self.assertEqual(len(self.sent), 2, 'and again now and then, for a new daemon')
+
+    def test_a_burst_of_changes_is_looked_at_once_it_settled(self):
+        self.keyboard_on(self.boss, self.t1.wins[0])
+        for w in self.t1.wins:
+            watcher.on_focus_change(self.boss, w, {'focused': True})
+        self.assertEqual(self.sent, [], 'not in the middle of it')
+        self.keyboard_on(self.boss, self.t1.wins[1])
+        self.run_timers()
+        self.assertEqual(self.sent, [{'op': 'focus', 'kitty_window': 2, 'focused': True}])
 
 
 class WatcherWithoutDaemonTest(unittest.TestCase):
@@ -915,6 +1065,29 @@ class CloseDialogTest(unittest.TestCase):
         watcher._on_dialog_closed(w)
         self.assertEqual(self.boss.os_closes[-1], (1, 'imperative'))
 
+    def test_the_daemon_hears_that_you_said_yes(self):
+        daemon = Listener(watcher._SOCK)
+        try:
+            self.boss.confirm_os_window_close(1)
+            watcher.on_set_user_var(self.boss, self.dialog(), {'key': 'deck_close', 'value': 'close'})
+            self.assertIn({'op': 'leaving', 'whole': True}, daemon.wait(1))
+        finally:
+            daemon.close()
+
+    def test_one_window_of_two_lists_only_its_own_sessions(self):
+        other = TabManager([Tab(30, [Window(4)])], os_window_id=2)
+        self.boss.all_tab_managers.append(other)
+        self.boss.os_window_map[2] = other
+        daemon = Listener(watcher._SOCK)
+        try:
+            self.boss.confirm_os_window_close(1)
+            self.assertEqual(self.boss.launches[0][1][1:], ['confirm-close', '--windows', '1,2,3'])
+            watcher.on_set_user_var(self.boss, self.dialog(), {'key': 'deck_close', 'value': 'close'})
+            self.assertIn({'op': 'leaving', 'whole': False}, daemon.wait(1))
+            self.assertEqual(self.boss.os_closes, [(1, 'imperative')])
+        finally:
+            daemon.close()
+
     def test_other_windows_user_vars_are_not_answers(self):
         self.boss.confirm_os_window_close(1)
         watcher.on_set_user_var(self.boss, self.boss.window_id_map[1], {'key': 'deck_close', 'value': 'close'})
@@ -950,6 +1123,93 @@ class CloseDialogTest(unittest.TestCase):
         tab = self.dialog().tab
         t = tab_bar.draw_title({'fmt': Fmt(), 'title': 'x', 'tab_id': tab.id, 'index': 3})
         self.assertIn('Close the deck?', t)
+
+
+# ---- watcher.py: the click that focuses the rail -----------------------------------
+
+class FocusClickTests(unittest.TestCase):
+    """kitty keeps the press and the release of a click that focuses a pane."""
+
+    def setUp(self):
+        fdt = sys.modules['kitty.fast_data_types']
+        self.sent, self.redirected = [], []
+        new = dict(PRESS=0, RELEASE=1, DRAG=2, GLFW_MOUSE_BUTTON_LEFT=0,
+                   cell_size_for_window=lambda osw: (10, 20),
+                   get_mouse_data_for_window=lambda osw, tab, win: {'cell_x': 5, 'cell_y': 8},
+                   redirect_mouse_handling=self.redirected.append,
+                   send_mouse_event=lambda screen, x, y, button, action, mods, px, py: self.sent.append((action, x, y, px, py)))
+        for name, value in new.items():
+            setattr(fdt, name, value)
+            self.addCleanup(delattr, fdt, name)
+
+        class ClickBoss(Boss):
+            mouse_handler = None
+
+            def switch_focus_to_in_active_tab(self, window_id):
+                self.window_id_map[window_id].written.append('focus')
+
+            def mouse_event(self, *args):
+                pass
+
+        self.rail, self.pane = Window(7, Geo(5, 0, 265, 900), rail=True, columns=26), Window(8)
+        self.rail.screen.lines = 44
+        self.rail.show_title_bar = True
+        for w in (self.rail, self.pane):
+            w.os_window_id, w.tab_id = 1, 10
+        self.boss = ClickBoss(TabManager([Tab(10, [self.rail, self.pane])]))
+        watcher._install_click_hook(self.boss)
+
+    def mouse(self, x, y, button=-1, held=0, action=-1):
+        self.boss.mouse_handler(types.SimpleNamespace(x=x, y=y, button=button, currently_pressed_button=held, action=action))
+
+    def test_a_drag_reaches_the_rail_however_long_the_button_was_held_first(self):
+        self.boss.switch_focus_to_in_active_tab(7)
+        self.assertEqual(self.rail.written, [watcher.RAIL_KEYBOARD_FOCUS, 'focus'], 'the rail has no click to guess at')
+        self.assertEqual((self.redirected, self.sent), ([True], []))
+        self.mouse(65, 200)
+        self.mouse(900, 300.4)  # over the pane beside it: still the rail's
+        self.mouse(75, 700, button=0, held=-1, action=0)
+        self.assertEqual(self.sent, [(0, 5, 8, 55, 170), (2, 6, 9, 60, 180), (2, 25, 14, 895, 280), (1, 7, 34, 70, 680)])
+        self.assertEqual((self.redirected, self.boss.mouse_handler), ([True, False], None))
+
+    def test_a_click_without_moving(self):
+        self.boss.switch_focus_to_in_active_tab(7)
+        self.mouse(60, 190, button=0, held=-1, action=0)
+        self.assertEqual([s[:3] for s in self.sent], [(0, 5, 8), (1, 5, 8)])
+        self.assertIsNone(self.boss.mouse_handler)
+
+    def test_another_button_is_no_click(self):
+        self.boss.switch_focus_to_in_active_tab(7)
+        self.mouse(60, 190, button=1, held=-1, action=0)
+        self.assertEqual((self.sent, self.redirected, self.boss.mouse_handler), ([], [True, False], None))
+
+    def test_other_panes_are_left_alone(self):
+        self.boss.switch_focus_to_in_active_tab(8)
+        self.assertEqual((self.pane.written, self.redirected, self.boss.mouse_handler), (['focus'], [], None))
+        # Nor is kitty's own use of the mouse disturbed (choosing a pane by clicking it).
+        self.boss.mouse_handler = mine = lambda ev: None
+        self.boss.switch_focus_to_in_active_tab(7)
+        self.assertEqual((self.redirected, self.boss.mouse_handler), ([], mine))
+
+    def test_the_mouse_is_given_back_whatever_goes_wrong(self):
+        import contextlib
+        import io
+        self.boss.switch_focus_to_in_active_tab(7)
+        self.rail.geometry = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.mouse(60, 190)
+        self.assertEqual((self.redirected, self.boss.mouse_handler), ([True, False], None))
+        # The rail closed under it.
+        self.boss.switch_focus_to_in_active_tab(7)
+        self.boss.active_tab_manager = None
+        self.boss.all_tab_managers = []
+        self.mouse(60, 190)
+        self.assertIsNone(self.boss.mouse_handler)
+
+    def test_hooked_once(self):
+        hooked = type(self.boss).switch_focus_to_in_active_tab
+        watcher._install_click_hook(self.boss)
+        self.assertIs(type(self.boss).switch_focus_to_in_active_tab, hooked)
 
 
 # ---- tab_bar.py: tab titles -------------------------------------------------------
@@ -1108,6 +1368,10 @@ class HeaderTest(unittest.TestCase):
         self.assertEqual(self.plain(tab_bar.pill(self.t2, 2)), '● 2 web')
         self.assertEqual(self.plain(tab_bar.pill(self.t2, 2, name_max=2)), '● 2 w…')
         self.assertEqual(self.plain(tab_bar.pill(self.t3, 3)), '3 new session', 'no session yet')
+        # The name you gave it comes first.
+        self.t1.name = 'Games'
+        self.assertEqual(self.plain(tab_bar.pill(self.t1, 1)), '◆○ 1 Games 5m')
+        self.t1.name = ''
         # One project: its name, once.
         self.write({'1': {'status': 'your_turn', 'seen': True, 'project': 'fish', 'index': 1},
                     '2': {'status': 'working', 'project': 'fish', 'index': 2}})
@@ -1213,7 +1477,45 @@ class RailWidthTest(unittest.TestCase):
         self.tab = Tab(10, [self.rail, self.pane])
         self.boss = Boss(TabManager([self.tab]))
         watcher._rail_seen.clear()
+        watcher._dragged.clear()
+        watcher._dragged.add(10)
         watcher._note_widths(self.boss, 28)
+
+    def test_a_session_widened_at_the_rails_cost_is_no_new_width(self):
+        watcher._dragged.clear()
+        self.tab.active_window = self.pane             # the resize keys, on the session
+        self.set_rail(200, 20)
+        self.assertIsNone(watcher.user_width(self.boss, 28))
+        self.tab.active_window = self.rail             # the same keys, on the rail
+        self.assertEqual(watcher.user_width(self.boss, 28), 20)
+
+    def test_a_session_moved_past_the_rail_is_no_new_width(self):
+        from kitty.layout.splits import Pair
+        root = Pair()
+        root.one, root.two = 1, 9
+        self.tab.current_layout.pairs_root = root
+        self.set_rail(400, 40)
+        self.assertIsNone(watcher.user_width(self.boss, 28))
+        root.one, root.two = 9, 1
+        self.assertEqual(watcher.user_width(self.boss, 28), 40)
+
+    def test_a_drag_shorter_than_a_tick_is_heard(self):
+        watcher._dragged.clear()
+        boss = self.boss
+
+        def start(*args):
+            boss.drag_resize_of_window = types.SimpleNamespace(is_active=True, tab_id=10)
+            return True
+
+        boss.drag_resize_start = start
+        watcher._watch_drags(boss)
+        hooked = boss.drag_resize_start
+        watcher._watch_drags(boss)
+        self.assertIs(boss.drag_resize_start, hooked, 'once')
+        self.assertTrue(boss.drag_resize_start(1, 2))
+        boss.drag_resize_of_window = types.SimpleNamespace(is_active=False)
+        self.set_rail(400, 40)
+        self.assertEqual(watcher.user_width(boss, 28), 40)
 
     def set_rail(self, px, cols):
         self.rail.geometry = Geo(0, 0, px, 500)
@@ -1420,6 +1722,25 @@ class HotReloadTest(unittest.TestCase):
         # A hook the old watcher didn't have reaches existing panes and new ones.
         self.assertEqual(self.pane.watchers.on_resize, [new['on_resize']])
         self.assertEqual(self.kw.global_watchers().on_resize, [new['on_resize']])
+
+    def test_a_rail_whose_text_was_cut_is_told_once(self):
+        fdt = sys.modules['kitty.fast_data_types']
+        rail, pane = Window(7, rail=True), Window(8)
+        boss = Boss(TabManager([Tab(10, [rail, pane])]))
+        fdt.timers = []
+        # Squeezed and back, as kitty does while a pane moves in; the pane beside it too.
+        for w in (rail, pane, rail):
+            watcher.on_resize(boss, w, {})
+        self.assertEqual((len(fdt.timers), rail.written), (1, []), 'once things are in place')
+        fdt.timers[0][0](None)
+        self.assertEqual((rail.written, pane.written), ([watcher.RAIL_REDRAW], []))
+        # The next time too, and a rail gone by then is no trouble.
+        gone = Window(9, rail=True)
+        watcher.on_resize(boss, rail, {})
+        watcher.on_resize(boss, gone, {})
+        for fire, _, _ in fdt.timers[1:]:
+            fire(None)
+        self.assertEqual((rail.written, gone.written), ([watcher.RAIL_REDRAW] * 2, []))
 
     def test_twice_in_a_row(self):
         deck.hot_reload(self.boss, self.path)

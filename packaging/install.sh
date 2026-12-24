@@ -9,7 +9,8 @@
 #   packaging/install.sh --voice         also set up voice prompts (Meta+Space): offline
 #                                        speech to text, about 1 GB in ~/.local/share
 #   packaging/install.sh --no-autostart  don't start it at login (it then starts with Meta+C)
-#   packaging/install.sh --uninstall     remove everything again
+#   packaging/install.sh --uninstall     remove it again (asks before closing an open deck;
+#                                        says what it leaves)
 set -euo pipefail
 
 ADD_TO_PANEL=0; VOICE=0; UNINSTALL=0; AUTOSTART=1
@@ -26,20 +27,47 @@ done
 cd "$(dirname "$0")/.."
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/claude-deck"
-APPS="$HOME/.local/share/applications"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS="$DATA/applications"
 WIDGET_ID="com.borislisandro.claudedeck"
 
 say() { printf '\033[1;38;2;217;119;87m✻\033[0m %s\n' "$*"; }
 
+kglobalaccel() { # method args...
+    gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
+        --method "org.kde.KGlobalAccel.$1" "${@:2}" 2>/dev/null
+}
+
 if (( UNINSTALL )); then
+    if [[ -n "${CLAUDE_DECK_SID:-}" ]]; then
+        echo "This terminal is in the deck, which uninstalling closes. Run it from another one." >&2
+        exit 1
+    fi
+    # Closing the deck ends every Claude session and whatever runs in its panes.
+    if "$BIN" ls >/dev/null 2>&1 && "$BIN" watch --once 2>/dev/null | grep -q '"running": *true'; then
+        "$BIN" ls || true
+        if [[ ! -t 0 ]]; then
+            echo "The deck is open. Close it first: claude-deck quit" >&2
+            exit 1
+        fi
+        read -rp "Uninstalling closes the deck and every session above. Go on? [y/N] " yes
+        [[ "$yes" == [yY]* ]] || { say "Nothing was changed."; exit 1; }
+    fi
     "$BIN" stop 2>/dev/null || true
     "$BIN" autostart off >/dev/null 2>&1 || rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/claude-deck.desktop"
     kpackagetool6 -t Plasma/Applet -r "$WIDGET_ID" 2>/dev/null || true
-    rm -f "$BIN" "$APPS/claude-deck.desktop" "$HOME/.local/share/kglobalaccel/claude-deck.desktop" \
-          "$APPS/claude-deck-voice.desktop" "$HOME/.local/share/kglobalaccel/claude-deck-voice.desktop" \
-          "$HOME/.local/share/icons/hicolor/scalable/apps/claudedeck.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/claude-deck.svg"
-    rm -rf "$HOME/.local/share/claude-deck"
-    say "Uninstalled. Your saved workspace is kept in ~/.local/state/claude-deck."
+    kglobalaccel unregister claude-deck.desktop _launch >/dev/null || true
+    kglobalaccel unregister claude-deck.desktop NextWaiting >/dev/null || true
+    kglobalaccel unregister claude-deck-voice.desktop _launch >/dev/null || true
+    rm -f "$BIN" "$APPS/claude-deck.desktop" "$DATA/kglobalaccel/claude-deck.desktop" \
+          "$APPS/claude-deck-voice.desktop" "$DATA/kglobalaccel/claude-deck-voice.desktop" \
+          "$DATA/icons/hicolor/scalable/apps/claudedeck.svg" "$DATA/icons/hicolor/scalable/apps/claude-deck.svg"
+    rm -rf "$DATA/claude-deck"
+    say "Uninstalled. Still here, to delete yourself if you want:"
+    say "  ${XDG_STATE_HOME:-$HOME/.local/state}/claude-deck   saved workspaces, usage, logs"
+    say "  ${XDG_CONFIG_HOME:-$HOME/.config}/claude-deck   your settings"
+    say "  ~/.cache/huggingface/hub/models--*whisper*   the speech model, if you set up voice"
+    say "  the island on your panel, if you added it: right-click it, Remove"
     exit 0
 fi
 
@@ -48,12 +76,14 @@ for tool in kitty cargo kpackagetool6 gdbus; do
 done
 
 say "Building (release)…"
-nice -n 19 ionice -c3 cargo build --release --quiet
+# Here, wherever your cargo usually builds: this is where it is installed from.
+CARGO_TARGET_DIR="$PWD/target" nice -n 19 ionice -c3 cargo build --release --locked --quiet
 
 say "Installing the binary to $BIN"
 install -Dm755 target/release/claude-deck "$BIN"
 # A running deck keeps its sessions; the daemon is swapped underneath it.
-"$BIN" upgrade 2>/dev/null | sed 's/^/  /' || true
+UPGRADED=1
+"$BIN" upgrade 2>&1 | sed 's/^/  /' || UPGRADED=0
 if (( AUTOSTART )); then
     say "Starting in the background, now and at every login"
     "$BIN" autostart on >/dev/null
@@ -62,7 +92,9 @@ else
 fi
 
 say "Installing the panel widget"
+WIDGET_CHANGED=0
 if kpackagetool6 -t Plasma/Applet -s "$WIDGET_ID" >/dev/null 2>&1; then
+    diff -rq plasmoid/package "$DATA/plasma/plasmoids/$WIDGET_ID" >/dev/null 2>&1 || WIDGET_CHANGED=1
     kpackagetool6 -t Plasma/Applet -u plasmoid/package >/dev/null
 else
     kpackagetool6 -t Plasma/Applet -i plasmoid/package >/dev/null
@@ -71,30 +103,30 @@ fi
 # The icon name has no dash on purpose: KDE trims "claude-deck" to "claude" when a theme lacks it,
 # which picks up a theme's Anthropic logo instead of ours.
 say "Installing the launcher and global shortcuts (Meta+C, Meta+Shift+C, Meta+Space)"
-install -Dm644 packaging/claude-deck.svg "$HOME/.local/share/icons/hicolor/scalable/apps/claudedeck.svg"
-mkdir -p "$APPS" "$HOME/.local/share/kglobalaccel"
+install -Dm644 packaging/claude-deck.svg "$DATA/icons/hicolor/scalable/apps/claudedeck.svg"
+mkdir -p "$APPS" "$DATA/kglobalaccel"
 for f in claude-deck claude-deck-voice; do
     sed "s|@BIN@|$BIN|g" "packaging/$f.desktop" > "$APPS/$f.desktop"
-    ln -sf "$APPS/$f.desktop" "$HOME/.local/share/kglobalaccel/$f.desktop"
+    ln -sf "$APPS/$f.desktop" "$DATA/kglobalaccel/$f.desktop"
 done
 kbuildsycoca6 >/dev/null 2>&1 || true
 # kglobalaccel reads launcher shortcuts at login; register them now too, the way
 # System Settings does, so they work without logging out.
-register_shortcut() { # action-id friendly-name qt-key-code [launcher]
+register_shortcut() { # action-id friendly-name qt-key-code [launcher] [component]
     local launcher="${4:-claude-deck.desktop}" component="${5:-Claude Deck}"
     local id="['$launcher', '$1', '$component', '$2']"
-    gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
-        --method org.kde.KGlobalAccel.doRegister "$id" >/dev/null 2>&1 || return 0
-    gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
-        --method org.kde.KGlobalAccel.setShortcutKeys "$id" "[([$3],)]" 4 >/dev/null 2>&1 || true
+    kglobalaccel doRegister "$id" >/dev/null || return 0
+    # The default (flag 8), then the key itself (2) without the flag that overrides (4):
+    # a key you chose in System Settings stays.
+    kglobalaccel setShortcutKeys "$id" "[([$3],)]" 8 >/dev/null || true
+    kglobalaccel setShortcutKeys "$id" "[([$3],)]" 2 >/dev/null || true
 }
 META=$((0x10000000)); SHIFT=$((0x02000000)); KEY_C=$((0x43)); KEY_SPACE=$((0x20))
 register_shortcut _launch "Claude Deck" $((META + KEY_C))
 register_shortcut NextWaiting "Jump to the Session Waiting Longest" $((META + SHIFT + KEY_C))
 # An earlier install put the voice shortcut on the main launcher, where KWin never
 # found it: free Meta+Space there first.
-gdbus call --session --dest org.kde.kglobalaccel --object-path /kglobalaccel \
-    --method org.kde.KGlobalAccel.unregister claude-deck.desktop Voice >/dev/null 2>&1 || true
+kglobalaccel unregister claude-deck.desktop Voice >/dev/null || true
 register_shortcut _launch "Talk to Claude" $((META + KEY_SPACE)) claude-deck-voice.desktop "Talk to Claude"
 
 if (( ADD_TO_PANEL )); then
@@ -141,17 +173,26 @@ fi
 
 if (( VOICE )); then
     say "Setting up voice prompts (offline speech to text)"
-    "$BIN" voice setup 2>&1 | sed 's/^/  /'
+    "$BIN" voice setup 2>&1 | sed 's/^/  /' || say "Voice setup failed. Everything else is installed; try again with: claude-deck voice setup"
 fi
 
 # Ready on the panel now, without opening the deck (after voice setup, so the
 # speech model it keeps loaded is the one just installed).
-if (( AUTOSTART )); then
+if (( AUTOSTART && UPGRADED )); then
     "$BIN" start || true
 fi
 
+if (( ! UPGRADED )); then
+    say "Installed, but the running deck could not be handed to the new version (see above)."
+    say "Its sessions are still open. Run: claude-deck upgrade"
+    exit 1
+fi
+if (( WIDGET_CHANGED )); then
+    say "The panel widget changed: the panel shows the old one until you log out and in, or run"
+    say "  systemctl --user restart plasma-plasmashell"
+fi
 say "Done. Click the critter on the panel or press Meta+C (or run: claude-deck) to open the deck."
-if [[ -x "$HOME/.local/share/claude-deck/voice/env/bin/python" ]]; then
+if [[ -x "$DATA/claude-deck/voice/env/bin/python" ]]; then
     say "Press Meta+Space anywhere and talk to start a session."
 else
     say "For voice prompts (Meta+Space): packaging/install.sh --voice, or claude-deck voice setup"

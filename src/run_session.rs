@@ -54,6 +54,51 @@ pub fn find_claude() -> PathBuf {
     PathBuf::from("claude")
 }
 
+/// "2.1.358 (Claude Code)", or the "2.1.358" a versioned install is named by.
+pub fn parse_claude_version(v: &str) -> Option<(u32, u32, u32)> {
+    let mut it = v.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next()??, it.next()??))
+}
+
+/// The installed Claude Code's version. Its own installer names the file by it; any other
+/// install is asked, once per file, and never waited on for long.
+pub fn claude_version() -> Option<(u32, u32, u32)> {
+    type Known = Option<(PathBuf, Option<std::time::SystemTime>, Option<(u32, u32, u32)>)>;
+    static KNOWN: std::sync::Mutex<Known> = std::sync::Mutex::new(None);
+    let exe = std::fs::canonicalize(find_claude()).ok()?;
+    if let Some(v) = exe.file_name().and_then(|n| parse_claude_version(n.to_str()?)) {
+        return Some(v);
+    }
+    let mtime = std::fs::metadata(&exe).and_then(|m| m.modified()).ok();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, at, v)) = &*known {
+        if *path == exe && *at == mtime {
+            return *v;
+        }
+    }
+    let v = ask_version(&exe);
+    *known = Some((exe, mtime, v));
+    v
+}
+
+fn ask_version(exe: &std::path::Path) -> Option<(u32, u32, u32)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    parse_claude_version(&out)
+}
+
 #[derive(Debug, PartialEq)]
 enum Next {
     Resume,
@@ -92,6 +137,10 @@ fn menu(code: Option<i32>) -> Next {
     if terminal::enable_raw_mode().is_err() {
         return Next::Close;
     }
+    // What you were typing to a Claude that was already gone is no answer to this: the rest of
+    // the word gets its moment, then all of it goes.
+    std::thread::sleep(Duration::from_millis(300));
+    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
     let next = loop {
         match read() {
             Ok(Event::Key(KeyEvent { code, kind: KeyEventKind::Press, .. })) => {
@@ -108,12 +157,25 @@ fn menu(code: Option<i32>) -> Next {
     next
 }
 
-/// `prompt`: what the first Claude starts on (a voice prompt). Not sent again when the
+/// Whether Claude has a transcript of a conversation (`<claude>/projects/<folder>/<id>.jsonl`).
+fn has_transcript(claude_dir: &std::path::Path, id: &str) -> bool {
+    let file = format!("{id}.jsonl");
+    std::fs::read_dir(claude_dir.join("projects")).into_iter().flatten().flatten().any(|d| d.path().join(&file).is_file())
+}
+
+/// A `--resume` that failed at once, for a conversation Claude never saved (nothing was said in
+/// it) or has cleaned up: trying again would only say so again.
+fn nothing_to_resume(code: Option<i32>, took: Duration, transcript: bool) -> bool {
+    !transcript && took < Duration::from_secs(20) && code.is_some_and(|c| c != 0 && c != 127)
+}
+
+/// `teleport`: bring a cloud session here first; which one ("": Claude asks). `prompt`: what the first Claude starts on (a voice prompt). Not sent again when the
 /// conversation is resumed or a new one started from the exit menu.
 pub fn run(
     sid: Option<String>,
     resume: Option<String>,
     prompt: Option<String>,
+    mut teleport: Option<String>,
     extra: Vec<String>,
 ) -> i32 {
     let sid = sid.unwrap_or_else(new_sid);
@@ -134,18 +196,37 @@ pub fn run(
         libc::signal(libc::SIGQUIT, ignore as *const () as libc::sighandler_t);
     }
 
+    let interrupt_hook = std::fs::read_to_string(&settings).is_ok_and(|s| s.contains("\"Interrupt\""));
     let mut prompt = prompt.filter(|p| !p.trim().is_empty());
     // The conversation this pane is on, as last known: what "resume" goes back to
     // should the daemon not answer when Claude exits.
     let mut known_id = resume.clone();
     let mut resume_id = resume;
     let mut continue_last = false;
+    // A new conversation in a pane that was on another.
+    let mut fresh = false;
     loop {
-        let _ = proto::call(&Request::Register { sid: sid.clone(), kitty_window, cwd: cwd.clone() }, Duration::from_millis(500));
+        let register = Request::Register {
+            sid: sid.clone(),
+            kitty_window,
+            cwd: cwd.clone(),
+            interrupt_hook,
+            resume: resume_id.clone(),
+            fresh: std::mem::take(&mut fresh),
+            args: extra.clone(),
+        };
+        let _ = proto::call(&register, Duration::from_millis(500));
         let mut cmd = Command::new(&claude);
-        cmd.arg("--settings").arg(&settings).args(&cfg.claude_args);
-        if let Some(id) = resume_id.take() {
+        cmd.arg("--settings").arg(&settings);
+        if cfg.remote_control {
+            cmd.arg("--remote-control");
+        }
+        cmd.args(&cfg.claude_args);
+        let resuming = resume_id.take();
+        if let Some(id) = &resuming {
             cmd.arg("--resume").arg(id);
+        } else if let Some(which) = &teleport {
+            cmd.arg("--teleport").args(Some(which).filter(|w| !w.is_empty()));
         } else if std::mem::take(&mut continue_last) {
             cmd.arg("--continue");
         }
@@ -161,6 +242,7 @@ pub fn run(
         for v in PARENT_SESSION_VARS {
             cmd.env_remove(v);
         }
+        let started = std::time::Instant::now();
         let code = match cmd.status() {
             Ok(st) => st.code(),
             Err(e) => {
@@ -177,14 +259,30 @@ pub fn run(
         if claude_id.is_some() {
             known_id = claude_id;
         }
+        if resuming.is_some_and(|id| nothing_to_resume(code, started.elapsed(), has_transcript(&paths::claude_files().0, &id))) {
+            println!("\r\n\x1b[2m  Claude has nothing saved of that conversation: starting a new one here.\x1b[0m\r\n");
+            known_id = None;
+            fresh = true;
+            continue;
+        }
+        // The cloud session is a local conversation from here on.
+        if known_id.is_some() {
+            teleport = None;
+        }
         match menu(code) {
             Next::Resume => match &known_id {
                 Some(id) => resume_id = Some(id.clone()),
+                // The cloud session never came (the wrong repository, say): ask for it again.
+                None if teleport.is_some() => {}
                 // Never told which conversation: the folder's latest, which another
                 // pane in the same folder may have written since.
                 None => continue_last = true,
             },
-            Next::Fresh => known_id = None,
+            Next::Fresh => {
+                known_id = None;
+                teleport = None;
+                fresh = true;
+            }
             Next::Close => return 0,
         }
     }
@@ -215,6 +313,32 @@ mod tests {
         for habit in [KeyCode::Esc, KeyCode::Char('c'), KeyCode::Up, KeyCode::Char(' ')] {
             assert_eq!(menu_choice(habit), None, "{habit:?}");
         }
+    }
+
+    #[test]
+    fn a_conversation_never_saved_is_not_resumed_for_ever() {
+        let s = Duration::from_secs;
+        assert!(nothing_to_resume(Some(1), s(2), false));
+        assert!(!nothing_to_resume(Some(1), s(2), true), "it is there: something else is wrong");
+        assert!(!nothing_to_resume(Some(1), s(60), false), "that one ran");
+        assert!(!nothing_to_resume(Some(0), s(2), false));
+        assert!(!nothing_to_resume(None, s(2), false), "killed");
+        assert!(!nothing_to_resume(Some(127), s(2), false), "no claude at all");
+
+        let dir = std::env::temp_dir().join(format!("claude-deck-tr-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("projects/-p")).unwrap();
+        assert!(!has_transcript(&dir, "abc"));
+        std::fs::write(dir.join("projects/-p/abc.jsonl"), "").unwrap();
+        assert!(has_transcript(&dir, "abc"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_claudes_version() {
+        assert_eq!(parse_claude_version("2.1.358 (Claude Code)\n"), Some((2, 1, 358)));
+        assert_eq!(parse_claude_version("2.1.358"), Some((2, 1, 358)));
+        assert_eq!(parse_claude_version("claude"), None);
+        assert_eq!(parse_claude_version("cli.js"), None);
     }
 
     #[test]

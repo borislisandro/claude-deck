@@ -35,10 +35,13 @@ PlasmoidItem {
     /// delegate can see its index fall off the end for an instant.
     readonly property var noSession: ({ sid: "", index: 0, status: "exited", seen: true, since: 0, project: "", cwd: "" })
     readonly property var noGroup: ({ key: "", tab: null, tabIndex: 0, sessions: [], top: noSession,
-        counts: { working: 0, needs_you: 0, your_turn: 0, exited: 0 }, model: "", projects: [], unseen: 0 })
+        counts: { working: 0, needs_you: 0, your_turn: 0, exited: 0 }, model: "", projects: [], unseen: 0, name: "" })
 
     /// Sessions grouped by deck tab, in on-screen order (see Logic.groupSessions).
-    readonly property var groups: Logic.groupSessions(sessions)
+    readonly property var groups: Logic.groupSessions(sessions, deck.tabs)
+
+    /// Something waits unseen, and not for so long that glowing about it is pointless.
+    readonly property bool glowing: sessions.some(s => !s.seen && (s.status === "needs_you" || now - s.since < 600000))
 
     function urgency(s) {
         return Logic.urgency(s)
@@ -55,6 +58,35 @@ PlasmoidItem {
         if (o[key]) delete o[key]
         else o[key] = true
         openKeys = o
+    }
+
+    /// sid -> what you typed for that session and have not sent (SessionDetail). Changed in
+    /// place: nothing on screen follows it but the box it is typed in.
+    property var drafts: ({})
+
+    /// What went wrong with the last thing you asked for, for a few seconds.
+    property string problem: ""
+    onProblemChanged: if (problem.length > 0) problemTimer.restart()
+    Timer {
+        id: problemTimer
+        interval: 8000
+        onTriggered: root.problem = ""
+    }
+    /// The binary cannot be run at all.
+    property bool broken: false
+
+    /// A key pressed on a card or a row of the popup: whether it means something there.
+    signal cardChosen()
+    signal cardToggled()
+    function cardKey(event, open) {
+        switch (event.key) {
+        case Qt.Key_Return:
+        case Qt.Key_Enter: cardChosen(); return true
+        case Qt.Key_Space: cardToggled(); return true
+        case Qt.Key_Right: if (!open) cardToggled(); return true
+        case Qt.Key_Left: if (open) cardToggled(); return true
+        }
+        return false
     }
 
     /// Room the popup keeps for cards and rows that are unrolling or rolling up
@@ -132,9 +164,8 @@ PlasmoidItem {
     /// A session is being dragged in the popup: no peeking at what the pointer crosses.
     property bool dragging: false
 
-    readonly property string bin: Plasmoid.configuration.binaryPath.length > 0
-        ? shellQuote(Plasmoid.configuration.binaryPath)
-        : "\"$HOME/.local/bin/claude-deck\""
+    readonly property string bin: Logic.binWord(Plasmoid.configuration.binaryPath)
+    onBinChanged: broken = false
 
     /// The island stays on the panel as a sleeping critter while the deck is closed.
     readonly property bool showIdle: Plasmoid.configuration.showWhenClosed
@@ -145,7 +176,7 @@ PlasmoidItem {
     Plasmoid.icon: "claudedeck"
     Plasmoid.title: "Claude Deck"
     toolTipMainText: "Claude Deck"
-    toolTipSubText: running ? deck.summary
+    toolTipSubText: broken ? Logic.problemOf(127, "") : running ? deck.summary
         : resident ? i18n("Ready. Click to open the deck, Meta+Space to talk to Claude")
         : i18n("Not running. Click to start the deck, Meta+Space to talk to Claude")
     toolTipItem: IslandToolTip { deckRoot: root }
@@ -250,13 +281,18 @@ PlasmoidItem {
         return Logic.shellQuote(s)
     }
 
-    /// Run `claude-deck <args>`; `cb(exitCode, stdout, stderr)` when it finishes.
+    /// Run `claude-deck <args>`; `cb(exitCode, stdout, stderr)` when it finishes. The popup
+    /// says so when something you asked for fails.
     property int nonce: 0
     function run(args, cb) {
         nonce += 1
         // The executable engine keys sources by command line; the comment keeps each unique.
         const cmd = bin + " " + args + " # " + nonce
-        execComponent.createObject(root, { cb: cb || null }).connectSource(cmd)
+        const done = Logic.isQuiet(args) ? cb : (code, out, err) => {
+            root.problem = Logic.problemOf(code, err)
+            if (cb) cb(code, out, err)
+        }
+        execComponent.createObject(root, { cb: done || null }).connectSource(cmd)
     }
 
     // One short-lived DataSource per command. A DataSource's `data` map gains a property
@@ -286,6 +322,7 @@ PlasmoidItem {
         const since = deck.rev || 0
         run("watch --once --since " + since, (code, out) => {
             const next = Logic.parseWatch(out)
+            root.broken = code === 126 || code === 127
             if (next) {
                 const wasRunning = root.running
                 // Only a real change is assigned: every assignment re-evaluates the
@@ -304,7 +341,7 @@ PlasmoidItem {
 
     Timer {
         id: retry
-        interval: 2000
+        interval: root.broken ? 15000 : 2000
         onTriggered: root.watch()
     }
 
@@ -318,7 +355,10 @@ PlasmoidItem {
         onTriggered: root.now = Date.now()
     }
 
+    property int instance: 0
+    Component.onDestruction: Logic.retire(instance)
     Component.onCompleted: {
+        instance = Logic.enlist()
         watch()
         voiceWatch()
     }
@@ -343,7 +383,7 @@ PlasmoidItem {
                 voiceOverlay.lost()
             } else {
                 root.voice = next
-                voiceOverlay.show(next)
+                if (Logic.isLead(root.instance)) voiceOverlay.show(next)
             }
             voiceWatch()
         })
@@ -386,9 +426,10 @@ PlasmoidItem {
     }
 
     /// Close one session's pane without raising the deck (the popup stays open).
-    /// The popup asks first when Claude is busy, so kitty doesn't have to.
-    function closeSession(sid) {
-        run("close " + shellQuote(sid) + " --force", peekedSid === sid ? afterPeek() : null)
+    /// `asked`: the popup asked first, so kitty doesn't have to. (If Claude got busy since,
+    /// nobody did.)
+    function closeSession(sid, asked) {
+        run("close " + shellQuote(sid) + (asked ? " --force" : ""), peekedSid === sid ? afterPeek() : null)
     }
 
     /// Close a whole deck tab and every session in it.
@@ -435,8 +476,11 @@ PlasmoidItem {
         if (i >= 0) run("activate " + shellQuote(sessions[i].sid))
     }
 
-    // The drop map's panes: fresh when the popup opens and when a drag starts.
+    // The drop map's panes: fresh when the popup opens, when a drag starts, and when a
+    // session comes, goes or moves to another tab meanwhile.
     onExpandedChanged: if (root.expanded) fetchPanes()
+    readonly property string arrangement: sessions.map(s => s.sid + ":" + s.tab + ":" + s.kitty_window).join(" ")
+    onArrangementChanged: if (root.expanded) fetchPanes()
 
     /// Forget opened-up and fetched state of sessions that are gone.
     onSessionsChanged: {
@@ -456,6 +500,7 @@ PlasmoidItem {
         }
         openKeys = prune(openKeys)
         replies = prune(replies)
+        for (const sid in drafts) if (!live[sid]) delete drafts[sid]
     }
 
     // ---- Finding the deck window; noticing the end of a fullscreen game ----
@@ -470,6 +515,10 @@ PlasmoidItem {
         onDataChanged: scanTimer.restart()
         onActiveTaskChanged: scanTimer.restart()
     }
+    TaskManager.VirtualDesktopInfo {
+        id: desktops
+        onCurrentDesktopChanged: scanTimer.restart()
+    }
 
     Timer {
         id: scanTimer
@@ -478,24 +527,32 @@ PlasmoidItem {
     }
 
     function scanTasks() {
-        let uuid = ""
-        let active = false
+        const T = TaskManager.AbstractTasksModel
+        const uuids = [], seen = []
         for (let i = 0; i < tasks.count; i++) {
             const idx = tasks.makeModelIndex(i)
-            const app = String(tasks.data(idx, TaskManager.AbstractTasksModel.AppId) || "")
-            if (app.indexOf("claude-deck") >= 0) {
-                const ids = tasks.data(idx, TaskManager.AbstractTasksModel.WinIdList) || []
-                if (ids.length > 0) uuid = String(ids[0])
-                active = tasks.data(idx, TaskManager.AbstractTasksModel.IsActive) === true
-                break
+            const on = tasks.data(idx, T.VirtualDesktops) || []
+            const t = {
+                // More than one with a workspace popped out into its own window.
+                deck: String(tasks.data(idx, T.AppId) || "").indexOf("claude-deck") >= 0,
+                active: tasks.data(idx, T.IsActive) === true,
+                fullscreen: tasks.data(idx, T.IsFullScreen) === true,
+                minimized: tasks.data(idx, T.IsMinimized) === true,
+                here: tasks.data(idx, T.IsOnAllVirtualDesktops) === true
+                    || Array.from(on).some(d => String(d) === String(desktops.currentDesktop)),
+                screen: String(tasks.data(idx, T.ScreenGeometry)),
             }
+            seen.push(t)
+            const ids = t.deck ? tasks.data(idx, T.WinIdList) || [] : []
+            if (ids.length > 0) uuids.push(String(ids[0]))
         }
-        deckUuid = uuid
-        deckActive = active
-        // The deck itself going fullscreen is not being away from it.
-        const fs = !active && tasks.data(tasks.activeTask, TaskManager.AbstractTasksModel.IsFullScreen) === true
+        deckUuid = uuids.join(",")
+        deckActive = seen.some(t => t.deck && t.active)
+        // The deck itself going fullscreen is not being away from it. Going to a window on
+        // another screen is not being back from the one that is.
+        const fs = !deckActive && (seen.some(t => t.active && t.fullscreen) || (wasFullscreen && Logic.inFullscreen(seen)))
         if (fs && !wasFullscreen) fullscreenSince = Date.now()
-        if (wasFullscreen && !fs && running && unseen > 0) {
+        if (wasFullscreen && !fs && running && unseen > 0 && Logic.isLead(instance)) {
             // Back from a game: Plasma held the notifications, so say it now, for what
             // began waiting meanwhile (not for what has been red since this morning).
             run("digest --since " + Math.floor(fullscreenSince))

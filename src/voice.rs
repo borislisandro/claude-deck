@@ -81,11 +81,14 @@ pub enum Heard {
 }
 
 /// Energy-based speech detection on 50 ms frames, against a noise floor it learns as
-/// it goes (minimum statistics: quiet frames pull it down at once, it creeps up
-/// slowly), so it works in a quiet room and next to a fan alike.
+/// it goes (the quietest frame of the last few seconds: words have gaps), so it works in
+/// a quiet room and next to a fan alike.
 pub struct Vad {
     grace_ms: u64,
-    floor: f32,
+    /// The levels the floor is the lowest of.
+    recent: std::collections::VecDeque<f32>,
+    /// Frames of digital silence in a row (see `NO_SOUND_DB`).
+    zeros: u32,
     t_ms: u64,
     started: bool,
     loud_run: u32,
@@ -96,9 +99,16 @@ pub struct Vad {
     max_ms: u64,
 }
 
+/// How many frames the noise floor looks back over: 5 s.
+const FLOOR_FRAMES: usize = 100;
+/// Below this no microphone hears a room: a dropped or not yet started stream. A frame or
+/// two of it say nothing about the noise; a run of them is a microphone that gates it.
+const NO_SOUND_DB: f32 = -80.0;
+const GATED_FRAMES: u32 = 4;
+
 impl Vad {
     pub fn new(silence_ms: u64, wait_ms: u64, max_ms: u64) -> Vad {
-        Vad { grace_ms: 250, floor: 0.0, t_ms: 0, started: false, loud_run: 0, speech_ms: 0, silent_ms: 0, silence_ms, wait_ms, max_ms }
+        Vad { grace_ms: 250, recent: Default::default(), zeros: 0, t_ms: 0, started: false, loud_run: 0, speech_ms: 0, silent_ms: 0, silence_ms, wait_ms, max_ms }
     }
 
     /// The first `ms` may hold the start chime (from speakers, the microphone hears
@@ -110,7 +120,8 @@ impl Vad {
     }
 
     pub fn floor(&self) -> f32 {
-        self.floor.max(-75.0)
+        let low = self.recent.iter().copied().reduce(f32::min).unwrap_or(-75.0);
+        low.max(-75.0)
     }
 
     pub fn heard_speech(&self) -> bool {
@@ -120,10 +131,12 @@ impl Vad {
     /// One frame's level, in dBFS.
     pub fn feed(&mut self, db: f32) -> Heard {
         self.t_ms += FRAME_MS;
-        if self.t_ms == FRAME_MS || db < self.floor {
-            self.floor = db;
-        } else {
-            self.floor += 0.05; // 1 dB a second
+        self.zeros = if db < NO_SOUND_DB { self.zeros + 1 } else { 0 };
+        if self.zeros == 0 || self.zeros >= GATED_FRAMES {
+            if self.recent.len() == FLOOR_FRAMES {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(db);
         }
         let floor = self.floor();
         let on = (floor + 12.0).max(-48.0);
@@ -222,38 +235,55 @@ fn within_one_edit(a: &str, b: &str) -> bool {
     edits + (a.len() - i) + (b.len() - j) <= 1
 }
 
+/// Whether `said` is `target` with one misheard letter. A digit or a one-letter word is no
+/// slip: "project b" is not project-a, and "claude deck" is not claude-deck-2.
+fn misheard(said: &[String], target: &[String]) -> bool {
+    let exact = |w: &[String]| -> Vec<String> {
+        w.iter().flat_map(|w| if w.chars().count() == 1 { vec![w.clone()] } else { w.chars().filter(char::is_ascii_digit).map(String::from).collect() }).collect()
+    };
+    let joined = target.concat();
+    joined.chars().count() >= 8 && exact(said) == exact(target) && within_one_edit(&said.concat(), &joined)
+}
+
 /// The project a prompt names, out of `projects` (folders, most relevant first).
 /// "In claude deck, fix …" finds ~/code/claude-deck, however Whisper spaced or
 /// hyphenated it. A long name matches anywhere (and survives one misheard letter);
 /// a short one ("api", "docs") only right after "in", "on", "for" …, or before
 /// "project" / "repo", so "update the docs" doesn't wander off into a docs folder.
+/// Of several: one said exactly, then one pointed at ("in api, copy it from claude deck"),
+/// then the first said, then the longest name.
 pub fn route(text: &str, projects: &[String]) -> Option<String> {
+    use std::cmp::Reverse;
     let said = words(text);
-    let mut best: Option<(usize, &String)> = None;
+    type Rank = (bool, bool, Reverse<usize>, usize);
+    let mut best: Option<(Rank, &String)> = None;
     for p in projects {
         let Some(name) = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        let target: String = words(&name).concat();
+        let parts = words(&name);
+        let target: String = parts.concat();
         if target.len() < 3 {
             continue;
         }
-        let long = target.len() >= 6;
-        let found = (0..said.len()).any(|i| {
-            (i + 1..=said.len().min(i + 4)).any(|j| {
-                let joined = said[i..j].concat();
-                let same = joined == target || (target.len() >= 8 && within_one_edit(&joined, &target));
-                if !same {
-                    return false;
+        for i in 0..said.len() {
+            for j in i + 1..=said.len().min(i + 4.max(parts.len())) {
+                let exact = said[i..j].concat() == target;
+                if !exact && !misheard(&said[i..j], &parts) {
+                    continue;
                 }
                 let before = i.checked_sub(1).map(|k| said[k].as_str());
                 let after = said.get(j).map(String::as_str);
-                long || matches!(before, Some("in" | "on" | "for" | "at" | "inside" | "into" | "to"))
-                    || matches!(after, Some("project" | "repo" | "repository" | "folder"))
-            })
-        });
-        if found && best.is_none_or(|(len, _)| target.len() > len) {
-            best = Some((target.len(), p));
+                let pointed = matches!(before, Some("in" | "on" | "for" | "at" | "inside" | "into" | "to"))
+                    || matches!(after, Some("project" | "repo" | "repository" | "folder"));
+                if target.len() < 6 && !pointed {
+                    continue;
+                }
+                let rank = (exact, pointed, Reverse(i), target.len());
+                if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+                    best = Some((rank, p));
+                }
+            }
         }
     }
     best.map(|(_, p)| p.clone())
@@ -276,39 +306,47 @@ fn is_filler(text: &str) -> bool {
 
 /// A prompt as Claude gets it: trimmed, and never mistaken for an option.
 pub fn clean_prompt(text: &str) -> String {
-    text.trim().trim_start_matches(['-', '—', '–']).trim().to_string()
+    text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '—' | '–')).trim_end().to_string()
 }
 
 // ---- Pausing what plays --------------------------------------------------------
 
 fn gdbus(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("gdbus").arg("call").arg("--session").args(args).output().ok()?;
+    let out = std::process::Command::new("gdbus").args(["call", "--session", "--timeout", "1"]).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Media players that are playing now (MPRIS). KDE Connect's are your phone's: left alone.
-fn playing_players() -> Vec<String> {
+/// Pause the media players that are playing now (MPRIS), and say which. All at once: one that
+/// doesn't answer holds up no other. KDE Connect's are your phone's: left alone.
+fn pause_players() -> Vec<String> {
     let Some(names) = gdbus(&["--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames"]) else {
         return vec![];
     };
-    names
-        .split(['\'', '"'])
-        .filter(|n| n.starts_with("org.mpris.MediaPlayer2.") && !n.contains("kdeconnect"))
-        .filter(|n| {
-            gdbus(&[
-                "--dest",
-                n,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.mpris.MediaPlayer2.Player",
-                "PlaybackStatus",
-            ])
-            .is_some_and(|s| s.contains("Playing"))
-        })
-        .map(String::from)
-        .collect()
+    let pause = |n: &str| {
+        let playing = gdbus(&[
+            "--dest",
+            n,
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.mpris.MediaPlayer2.Player",
+            "PlaybackStatus",
+        ])
+        .is_some_and(|s| s.contains("Playing"));
+        if playing {
+            player(n, "Pause");
+        }
+        playing.then(|| n.to_string())
+    };
+    std::thread::scope(|s| {
+        let asked: Vec<_> = names
+            .split(['\'', '"'])
+            .filter(|n| n.starts_with("org.mpris.MediaPlayer2.") && !n.contains("kdeconnect"))
+            .map(|n| s.spawn(move || pause(n)))
+            .collect();
+        asked.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
 }
 
 fn player(name: &str, method: &str) {
@@ -321,14 +359,7 @@ struct MediaPause(Vec<String>);
 
 impl MediaPause {
     fn start(enabled: bool) -> MediaPause {
-        if !enabled {
-            return MediaPause(vec![]);
-        }
-        let players = playing_players();
-        for p in &players {
-            player(p, "Pause");
-        }
-        MediaPause(players)
+        MediaPause(if enabled { pause_players() } else { vec![] })
     }
 
     fn resume(&mut self) {
@@ -393,6 +424,9 @@ struct Shared {
     ctl: mpsc::UnboundedSender<Control>,
     /// A new voice prompt wants to start: stop showing how this one ended, and go.
     release: tokio::sync::Notify,
+    /// Pauses your media, and plays it again once the recording is over: the process waits
+    /// for it before it goes.
+    media: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -446,6 +480,8 @@ async fn serve(sh: Arc<Shared>, stream: UnixStream) -> Result<()> {
                 sh.release.notify_one();
                 json!({ "ok": true })
             }
+            // The session is being launched: there is nothing left to hold back.
+            Some("cancel") if sh.state.locked().phase == "starting" => json!({ "error": "too late to cancel: the session is starting" }),
             Some("cancel") => {
                 let _ = sh.ctl.send(Control::Cancel);
                 json!({ "ok": true })
@@ -490,8 +526,14 @@ pub fn watch(since: u64) -> Result<()> {
         }
         let sock = socket();
         if sock.exists() {
-            // There but not answering: starting up, or left behind by one that crashed.
+            // There but not answering: starting up, or left behind by one that crashed (then
+            // nobody holds the lock).
             std::thread::sleep(Duration::from_millis(60));
+            if StdStream::connect(&sock).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+                && let Ok(Some(_lock)) = crate::daemon::acquire_lock(&paths::runtime_dir().join("voice.lock"))
+            {
+                let _ = std::fs::remove_file(&sock);
+            }
         } else {
             wait_for_file(&sock, deadline);
         }
@@ -535,7 +577,11 @@ fn wait_for_file(path: &Path, deadline: Instant) {
 }
 
 pub fn cancel() -> Result<()> {
-    ask(json!({ "op": "cancel" }), Duration::from_secs(2)).map(|_| ()).context("no voice prompt is listening")
+    let v = ask(json!({ "op": "cancel" }), Duration::from_secs(2)).context("no voice prompt is listening")?;
+    match v["error"].as_str() {
+        Some(e) => anyhow::bail!("{e}"),
+        None => Ok(()),
+    }
 }
 
 /// For trying voice prompts out without a microphone or a deck.
@@ -597,7 +643,8 @@ impl SttHost {
     /// Start the helper for `key` unless it runs already. It loads the model by itself;
     /// this doesn't wait for that.
     pub async fn warm(&self, key: &SttKey) -> Result<()> {
-        let mut h = self.helper.lock().await;
+        // Busy with a prompt (one you canceled, say): it is loaded, and that is all this asks.
+        let Ok(mut h) = self.helper.try_lock() else { return Ok(()) };
         Self::ensure(&mut h, key).await
     }
 
@@ -693,12 +740,17 @@ impl Stt {
 async fn run_stt_command(cmd: &[String], wav: &Path) -> Result<String> {
     let w = wav.display().to_string();
     let args: Vec<String> = cmd.iter().map(|a| config::expand_tilde(&a.replace("{wav}", &w))).collect();
-    let out = tokio::process::Command::new(&args[0]).args(&args[1..]).output().await.with_context(|| format!("could not run {}", args[0]))?;
+    let run = tokio::process::Command::new(&args[0]).args(&args[1..]).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(90), run).await.context("speech to text took too long")?;
+    let out = out.with_context(|| format!("could not run {}", args[0]))?;
     if !out.status.success() {
         anyhow::bail!("{} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" "))
 }
+
+/// Raw samples: without `--raw`, what it writes to a pipe is an AU file, big-endian.
+const PW_RECORD: [&str; 10] = ["--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-P", "{ media.name = \"Voice prompt\" }", "-"];
 
 fn recorder(audio: Option<&Path>) -> Result<tokio::process::Child> {
     if let Some(file) = audio {
@@ -710,7 +762,7 @@ fn recorder(audio: Option<&Path>) -> Result<tokio::process::Child> {
     let mut parec = tokio::process::Command::new("parec");
     parec.args(["--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=50", "--client-name=Claude Deck", "--stream-name=Voice prompt"]);
     let mut pw = tokio::process::Command::new("pw-record");
-    pw.args(["--rate", "16000", "--channels", "1", "--format", "s16", "--media-name", "Voice prompt", "-"]);
+    pw.args(PW_RECORD);
     for mut c in [parec, pw] {
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         if let Ok(child) = c.spawn() {
@@ -734,7 +786,8 @@ async fn listen(trial: Trial, after_another: bool) -> Result<()> {
     crate::daemon::ensure_runtime_dir()?;
     let lock_path = paths::runtime_dir().join("voice.lock");
     let mut lock = crate::daemon::acquire_lock(&lock_path)?;
-    for _ in 0..if after_another { 60 } else { 0 } {
+    // (A panel cleaning up after a crash may hold it for a moment, too.)
+    for _ in 0..if after_another { 60 } else { 5 } {
         if lock.is_some() {
             break;
         }
@@ -758,7 +811,24 @@ async fn listen(trial: Trial, after_another: bool) -> Result<()> {
     let start = now_ms();
     let state = State { seq: start, phase: "listening".into(), model: short_model(&v.model), started: start, ..State::default() };
     let (rev, _) = watch::channel(start);
-    let sh = Arc::new(Shared { state: Mutex::new(state), rev, ctl: ctl_tx, release: tokio::sync::Notify::new() });
+    let sh = Arc::new(Shared { state: Mutex::new(state), rev, ctl: ctl_tx, release: tokio::sync::Notify::new(), media: Mutex::new(None) });
+    // Left by one that was killed: your voice isn't kept.
+    let _ = std::fs::remove_file(wav_path());
+
+    // Told to stop (a logout, a kill): like a cancel, so your media plays again.
+    let sh3 = sh.clone();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
+        loop {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            let _ = sh3.ctl.send(Control::Cancel);
+            sh3.release.notify_one();
+        }
+    });
 
     let sh2 = sh.clone();
     tokio::spawn(async move {
@@ -788,7 +858,20 @@ async fn listen(trial: Trial, after_another: bool) -> Result<()> {
         _ = sh.release.notified() => {}
     }
     let _ = std::fs::remove_file(&sock);
+    let media = sh.media.locked().take();
+    if let Some(m) = media {
+        let _ = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || m.join())).await;
+    }
     Ok(())
+}
+
+/// A task that ends with whoever waits for it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// How the recording becomes text.
@@ -843,21 +926,51 @@ impl Drop for TempFile {
     }
 }
 
+fn wav_path() -> PathBuf {
+    paths::runtime_dir().join("voice-prompt.wav")
+}
+
+/// Until you cancel. A second "send" that came too late is no reason to stop looking.
+async fn canceled(ctl: &mut mpsc::UnboundedReceiver<Control>) {
+    loop {
+        match ctl.recv().await {
+            Some(Control::Cancel) => return,
+            Some(Control::Finish) => {}
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// How long the microphone may send nothing at all.
+const NO_AUDIO: Duration = Duration::from_secs(3);
+
 /// Ok(false): canceled.
 async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::UnboundedReceiver<Control>, trial: &Trial) -> Result<bool> {
     let v = &cfg.voice;
     let key = SttKey::of(v);
-    let mut engine = if !v.stt_command.is_empty() {
-        Engine::Command
-    } else if v.keep_loaded && daemon_keeps_model(&key).await {
-        Engine::Daemon(key)
-    } else {
-        Engine::Own(Box::new(Stt::start(&key).await?))
-    };
-    // Asking each player over D-Bus takes a moment per player: not before the
+    if v.stt_command.is_empty() && !python().exists() {
+        anyhow::bail!("Voice isn't set up yet. Run: claude-deck voice setup");
+    }
+    // Asking the daemon, and each player over D-Bus, may take a moment: neither before the
     // microphone opens, or the first words are lost.
+    let (own_command, keep) = (!v.stt_command.is_empty(), v.keep_loaded);
+    let engine = async move {
+        anyhow::Ok(if own_command {
+            Engine::Command
+        } else if keep && daemon_keeps_model(&key).await {
+            Engine::Daemon(key)
+        } else {
+            Engine::Own(Box::new(Stt::start(&key).await?))
+        })
+    };
+    let mut engine = AbortOnDrop(tokio::spawn(engine));
     let pause = v.pause_media && trial.audio.is_none();
-    let media = tokio::task::spawn_blocking(move || MediaPause::start(pause));
+    let (recorded, over) = std::sync::mpsc::channel::<()>();
+    *sh.media.locked() = Some(std::thread::spawn(move || {
+        let _media = MediaPause::start(pause);
+        // Until the recording is over, however that comes: `recorded` is dropped.
+        let _ = over.recv();
+    }));
     let chimed = v.sounds && trial.audio.is_none() && sound_file(&v.sound_listen).is_some();
     chime(chimed, &v.sound_listen);
 
@@ -870,7 +983,8 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
     let mut levels: Vec<f32> = vec![];
     let ended = loop {
         tokio::select! {
-            r = pcm.read_exact(&mut buf) => {
+            r = tokio::time::timeout(NO_AUDIO, pcm.read_exact(&mut buf)) => {
+                let Ok(r) = r else { anyhow::bail!("no sound comes from the microphone") };
                 if r.is_err() {
                     if trial.audio.is_none() {
                         anyhow::bail!("the microphone stopped");
@@ -907,9 +1021,7 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
         }
     };
     let _ = rec.kill().await;
-    if let Ok(mut media) = media.await {
-        media.resume();
-    }
+    drop(recorded);
     if !ended {
         anyhow::bail!("I didn't hear anything");
     }
@@ -918,22 +1030,25 @@ async fn hear_and_start(sh: &Arc<Shared>, cfg: &Config, ctl: &mut mpsc::Unbounde
         s.phase = "transcribing".into();
         s.levels.clear();
     });
-    let wav = TempFile(paths::runtime_dir().join("voice-prompt.wav"));
+    let wav = TempFile(wav_path());
     std::fs::write(&wav.0, wav_bytes(&samples))?;
     let projects: Vec<String> = picker::projects(cfg).into_iter().map(|(p, _)| p).filter(|p| Path::new(p) != paths::home()).collect();
     let hint = whisper_hint(&projects);
     let heard = tokio::select! {
-        r = transcribe(&mut engine, &v.stt_command, &wav.0, &hint) => r?,
-        Some(Control::Cancel) = ctl.recv() => return Ok(false),
+        r = async { transcribe(&mut (&mut engine.0).await??, &v.stt_command, &wav.0, &hint).await } => r?,
+        _ = canceled(ctl) => return Ok(false),
     };
     drop(wav);
-    drop(engine);
     let text = clean_prompt(&heard);
     if is_filler(&text) {
         anyhow::bail!("I didn't catch that");
     }
 
-    let cwd = route(&text, &projects).unwrap_or_else(|| config::expand_tilde(&v.default_dir));
+    let cwd = route(&text, &projects).unwrap_or_else(|| {
+        let d = config::expand_tilde(&v.default_dir);
+        // kitty would start it in some other folder without a word.
+        if Path::new(&d).is_dir() { d } else { paths::home().display().to_string() }
+    });
     let project = Path::new(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
     let sid = crate::run_session::new_sid();
     sh.update(|s| {
@@ -1004,10 +1119,12 @@ pub fn setup() -> Result<()> {
     let has_uv = std::process::Command::new("uv").arg("--version").output().is_ok_and(|o| o.status.success());
     if !python().exists() {
         println!("Making a Python environment for speech to text in {}", env.display());
+        // Left half made, or its Python has gone: start it over.
+        let clear: &[&str] = if env.exists() { &["--clear"] } else { &[] };
         if has_uv {
-            run(std::process::Command::new("uv").args(["venv", "--quiet", "--python", "3.12"]).arg(&env))?;
+            run(std::process::Command::new("uv").args(["venv", "--quiet", "--python", "3.12"]).args(clear).arg(&env))?;
         } else {
-            run(std::process::Command::new("python3").args(["-m", "venv"]).arg(&env))?;
+            run(std::process::Command::new("python3").args(["-m", "venv"]).args(clear).arg(&env))?;
         }
     }
     println!("Installing faster-whisper (offline speech to text)…");
@@ -1126,6 +1243,50 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_in_the_stream_is_not_a_quiet_room() {
+        // The microphone starts with 100 ms of nothing, then the fan: still nobody talks.
+        let mut vad = Vad::new(1000, 4000, 14_000);
+        feed(&mut vad, -90.3, 100);
+        assert_eq!(feed(&mut vad, -38.0, 5000), Heard::NoSpeech);
+        // The same gap after speech: it still ends a second after the last word.
+        let mut vad = Vad::new(1000, 4000, 14_000);
+        feed(&mut vad, -38.0, 500);
+        feed(&mut vad, -20.0, 1500);
+        feed(&mut vad, -90.3, 50);
+        assert_eq!(feed(&mut vad, -38.0, 1100), Heard::Ended);
+        // A microphone that gates the noise away is quiet, and speech stands out.
+        let mut vad = Vad::new(1000, 4000, 14_000);
+        feed(&mut vad, -90.3, 1000);
+        assert_eq!(feed(&mut vad, -30.0, 300), Heard::Speaking);
+        // The room got louder: not speech for longer than the floor looks back.
+        let mut vad = Vad::new(1000, 4000, 60_000);
+        feed(&mut vad, -60.0, 500);
+        feed(&mut vad, -20.0, 1000);
+        assert_eq!(feed(&mut vad, -40.0, 7000), Heard::Ended);
+    }
+
+    #[test]
+    fn a_late_second_send_does_not_block_cancel() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tx.send(Control::Finish).unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(30), canceled(&mut rx)).await.is_err());
+            tx.send(Control::Finish).unwrap();
+            tx.send(Control::Cancel).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(1), canceled(&mut rx)).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn pw_record_knows_its_options() {
+        // Its option parser stops at the first one it doesn't know.
+        if let Ok(o) = std::process::Command::new("pw-record").args(PW_RECORD[..9].iter()).arg("--help").output() {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+
+    #[test]
     fn the_whole_chime_is_not_speech() {
         // The deck's chime lasts half a second; heard through speakers it must not
         // start the prompt, which would then end a second after it.
@@ -1212,6 +1373,17 @@ mod tests {
     fn short_names_need_a_pointer() {
         let p = projects();
         assert_eq!(route("update the docs about voice", &p), None);
+        // One you point at beats one you mention, whichever is longer or said first.
+        assert_eq!(route("in api copy the retry logic from claude deck", &p).as_deref(), Some("/h/code/api"));
+        assert_eq!(route("fix the my website crash in api", &p).as_deref(), Some("/h/code/api"));
+        // Names one letter apart: the one you said, never its neighbor.
+        let q: Vec<String> = ["/h/project-a", "/h/project-b", "/h/website-v1", "/h/website-v2", "/h/claude-deck", "/h/claude-deck-2"].map(String::from).to_vec();
+        assert_eq!(route("in claude deck fix the island", &q).as_deref(), Some("/h/claude-deck"));
+        assert_eq!(route("in claude deck 2 fix the island", &q).as_deref(), Some("/h/claude-deck-2"));
+        assert_eq!(route("in project b add a test", &q).as_deref(), Some("/h/project-b"));
+        assert_eq!(route("in website v2 fix the footer", &q).as_deref(), Some("/h/website-v2"));
+        assert_eq!(route("in project c add a test", &q), None);
+        assert_eq!(route("in claude beck fix it", &q).as_deref(), Some("/h/claude-deck"), "a misheard letter still finds it");
         assert_eq!(route("what's the weather like", &p), None);
         assert_eq!(route("explain x to me", &p), None, "too short to ever match");
     }

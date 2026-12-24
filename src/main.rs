@@ -1,17 +1,22 @@
 #![allow(clippy::collapsible_if, clippy::unnecessary_sort_by)]
 
+#[macro_use]
+mod logline;
 mod config;
 mod critter;
 mod daemon;
+mod dropmap;
 mod git;
 mod hook;
 mod kitty;
 mod kwin;
 mod locked;
+mod motion;
 mod notify;
 mod paths;
 mod palette;
 mod picker;
+mod pixels;
 mod procs;
 mod proto;
 mod rail;
@@ -59,6 +64,9 @@ enum Cmd {
         /// Beside the session you were last in, in its folder (the rail's keys).
         #[arg(long)]
         near_last: bool,
+        /// Bring a cloud session here instead (one started on your phone or claude.ai/code).
+        #[arg(long)]
+        cloud: bool,
     },
     /// List sessions.
     Ls,
@@ -178,6 +186,9 @@ enum Cmd {
         /// The kitty pane this was opened from: start in its folder.
         #[arg(long, value_name = "WINDOW")]
         from: Option<String>,
+        /// Choose the project a cloud session is brought into.
+        #[arg(long)]
+        cloud: bool,
     },
     /// The session rail down the left of a deck tab (the deck opens it by itself).
     #[command(hide = true)]
@@ -213,12 +224,22 @@ enum Cmd {
     GotoWorkspace { n: u32 },
     /// The command palette: every session, workspace and deck action, fuzzy-searched (F1).
     Palette,
+    /// Run a claude-deck command for someone who can't show its error (the palette): a
+    /// notification says it
+    #[command(hide = true)]
+    Act {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
     /// The "close the deck?" dialog kitty opens when the deck window is closed.
     #[command(hide = true)]
     ConfirmClose {
         /// Asked because kitty is quitting, not because one window is closing.
         #[arg(long)]
         quit: bool,
+        /// Only these kitty panes close: the deck has another window, which stays.
+        #[arg(long, value_delimiter = ',')]
+        windows: Option<Vec<u64>>,
     },
     /// What every deck pane runs: claude with the deck's hooks.
     RunSession {
@@ -227,8 +248,11 @@ enum Cmd {
         #[arg(long)]
         resume: Option<String>,
         /// What the first Claude starts on.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,
+        /// Bring a cloud session here first: its id or link, or none to be asked which.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
+        teleport: Option<String>,
         /// The kitty pane this was opened from: start in its folder.
         #[arg(long, value_name = "WINDOW")]
         from: Option<String>,
@@ -257,7 +281,7 @@ enum Cmd {
         #[arg(long, hide = true)]
         adopt_kitty: Option<u32>,
         /// The first pane is a session starting on this prompt (a voice prompt).
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, allow_hyphen_values = true)]
         prompt: Option<String>,
         /// Start the deck minimized.
         #[arg(long, hide = true)]
@@ -315,12 +339,41 @@ enum VoiceCmd {
     },
 }
 
+/// The daemon went away in the middle of a long poll. An upgrade (or a crash someone recovers
+/// from at once) has the next one up within moments: what it says is the news, not "the deck
+/// isn't running", which would close the popup and drop what you were writing in it.
+fn after_restart() -> Result<Value> {
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        if proto::daemon_running() {
+            return call(Request::State);
+        }
+    }
+    anyhow::bail!("the daemon is gone")
+}
+
+/// Text from a session on one line of a terminal: without the control characters that could
+/// clear the screen or set its title.
+fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 fn call(req: Request) -> Result<Value> {
     proto::call(&req, Duration::from_secs(10))
 }
 
+/// Do it; when nothing could be done, say why and fail.
 fn ok(req: Request) -> Result<()> {
-    call(req).map(|_| ())
+    let v = call(req)?;
+    if v["ok"].as_bool() == Some(false) {
+        anyhow::bail!("{}", v["reason"].as_str().unwrap_or("nothing to do"));
+    }
+    Ok(())
+}
+
+/// Reopening many sessions takes a while.
+fn restore(index: usize) -> Result<Value> {
+    proto::call(&Request::Restore { index }, Duration::from_secs(120))
 }
 
 /// Start the daemon in the background (detached from this terminal) and wait for it.
@@ -351,8 +404,11 @@ pub fn start_daemon_with(cwd: Option<PathBuf>, extra: &[String]) -> Result<()> {
 fn spawn_daemon(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(paths::state_dir())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
-    let mut c = std::process::Command::new(paths::self_exe());
-    c.args(args).current_dir(paths::home()).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    // In a unit of its own: not the login entry's, nor the pane's that `upgrade` ran in.
+    let mut line = kitty::own_scope();
+    line.push(paths::self_exe().display().to_string());
+    let mut c = std::process::Command::new(&line[0]);
+    c.args(&line[1..]).args(args).current_dir(paths::home()).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     unsafe {
         c.pre_exec(|| {
             libc::setsid();
@@ -368,6 +424,12 @@ fn spawn_daemon(args: &[String]) -> Result<()> {
 /// the same kitty. With the deck closed, the new daemon simply waits in the background.
 fn upgrade() -> Result<()> {
     if !proto::daemon_running() {
+        if daemon::socket_owner(&paths::kitty_socket()).is_some() {
+            // Its daemon died; a new one finds the open deck by itself.
+            start_daemon_with(None, &["--background".to_string()])?;
+            println!("the deck was open without its daemon; a new one took it over");
+            return reload_kitty_side();
+        }
         println!("claude-deck is not running; nothing to upgrade");
         return Ok(());
     }
@@ -377,7 +439,9 @@ fn upgrade() -> Result<()> {
     let kitty_pid = daemon::socket_owner(&paths::kitty_socket());
     // The new kitty files first, whole (the new daemon writes the same again).
     kitty::write_config()?;
-    if kitty_pid.is_some() {
+    // A daemon that keeps its sessions on disk has them there to the last event; an older one's
+    // are as we just read them.
+    if kitty_pid.is_some() && !daemon::keeps_sessions(old) {
         std::fs::write(daemon::handoff_file(), serde_json::to_string(&state["sessions"])?)?;
     }
     // SIGKILL on purpose: the old daemon's shutdown would remove kitty's socket.
@@ -390,7 +454,8 @@ fn upgrade() -> Result<()> {
     }
     let _ = std::fs::remove_file(paths::daemon_socket());
     let args: Vec<String> = match kitty_pid {
-        Some(pid) => vec!["daemon".into(), "--adopt-kitty".into(), pid.to_string()],
+        // --background: just take it over, without coming to the front.
+        Some(pid) => vec!["daemon".into(), "--background".into(), "--adopt-kitty".into(), pid.to_string()],
         None => vec!["daemon".into(), "--background".into()],
     };
     spawn_daemon(&args).context("could not start the new daemon")?;
@@ -512,10 +577,10 @@ fn format_ls(v: &Value, color: bool) -> Vec<String> {
                 "{} {:>2} {:<20} {:<10} {:>6}  {}  {}",
                 paint(code, dot),
                 s["index"].as_u64().unwrap_or(0),
-                s["project"].as_str().unwrap_or(""),
+                clean(s["project"].as_str().unwrap_or("")),
                 st.replace('_', " "),
                 picker::elapsed(now, s["since"].as_u64().unwrap_or(now)),
-                detail,
+                clean(detail),
                 paint("2", s["sid"].as_str().unwrap_or("")),
             )
         })
@@ -683,9 +748,9 @@ fn format_checks(checks: &[(Level, String)], color: bool) -> Vec<String> {
         .collect()
 }
 
-fn exec_session(dir: &str) -> Result<()> {
+fn exec_session(dir: &str, args: &[&str]) -> Result<()> {
     std::env::set_current_dir(dir).with_context(|| format!("cd {dir}"))?;
-    let err = std::process::Command::new(paths::self_exe()).arg("run-session").exec();
+    let err = std::process::Command::new(paths::self_exe()).arg("run-session").args(args).exec();
     Err(err.into())
 }
 
@@ -715,14 +780,17 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Toggle => {
             if proto::daemon_running() { ok(Request::Toggle) } else { start_daemon(None) }
         }
-        Cmd::New { dir, placement, pick, near_last } => {
+        Cmd::New { dir, placement, pick, near_last, cloud } => {
             let dir = dir.map(|d| d.canonicalize()).transpose()?;
             if !proto::daemon_running() {
-                // The deck's first pane is a session in `dir`, or the picker.
-                return start_daemon(if pick { None } else { dir });
+                if !cloud {
+                    // The deck's first pane is a session in `dir`, or the picker.
+                    return start_daemon(if pick { None } else { dir });
+                }
+                start_daemon_with(None, &["--background".to_string()])?;
             }
             let cwd = dir.map(|d| d.display().to_string());
-            ok(Request::New { cwd, placement, pick, near_last })
+            ok(Request::New { cwd, placement, pick, near_last, cloud })
         }
         Cmd::Ls => {
             for line in format_ls(&call(Request::State)?, use_color()) {
@@ -749,8 +817,10 @@ fn run(cmd: Cmd) -> Result<()> {
             let mut since = since;
             loop {
                 let v = if proto::daemon_running() {
-                    proto::call(&Request::Watch { since }, Duration::from_secs(30))
-                        .unwrap_or_else(|_| serde_json::json!({ "running": false, "rev": 0 }))
+                    match proto::call(&Request::Watch { since }, Duration::from_secs(30)).or_else(|_| after_restart()) {
+                        Ok(v) => v,
+                        Err(_) => serde_json::json!({ "running": false, "rev": 0 }),
+                    }
                 } else {
                     // Wait (cheaply) for the deck to start, so the panel needn't poll.
                     let mut up = false;
@@ -799,7 +869,12 @@ fn run(cmd: Cmd) -> Result<()> {
             let v = call(Request::Reply { sid })?;
             let text = v["text"].as_str().unwrap_or("");
             if !text.is_empty() {
-                println!("{text}");
+                use std::io::IsTerminal;
+                if std::io::stdout().is_terminal() {
+                    println!("{}", text.lines().map(clean).collect::<Vec<_>>().join("\n"));
+                } else {
+                    println!("{text}");
+                }
             }
             Ok(())
         }
@@ -815,15 +890,17 @@ fn run(cmd: Cmd) -> Result<()> {
             if !proto::daemon_running() {
                 start_daemon_with(None, &["--background".to_string()])?;
             }
-            let v = call(Request::Restore { index })?;
-            if let Some(why) = v["reason"].as_str() {
-                eprintln!("claude-deck: {why}");
+            let v = restore(index)?;
+            match v["reason"].as_str() {
+                Some(why) if v["ok"].as_bool() == Some(false) => anyhow::bail!("{why}"),
+                Some(why) => eprintln!("claude-deck: {why}"),
+                None => {}
             }
             Ok(())
         }
         Cmd::Workspaces => {
-            for (i, w) in daemon::load_history().iter().enumerate() {
-                let names: Vec<&str> = w.sessions.iter().map(|s| s.project.as_str()).collect();
+            for (i, w) in daemon::closed_workspaces().iter().enumerate() {
+                let names: Vec<String> = w.sessions.iter().map(|s| clean(&s.project)).collect();
                 println!("{i}  {:>9}  ({})  {}", picker::ago(w.closed_at), names.len(), names.join(", "));
             }
             Ok(())
@@ -851,13 +928,31 @@ fn run(cmd: Cmd) -> Result<()> {
             anyhow::bail!("the daemon is still running; see {}", paths::log_file().display())
         }
         Cmd::Autostart { state } => autostart(state),
-        Cmd::Pick { exec, placement, from } => {
+        Cmd::Pick { exec, placement, from, cloud } => {
             enter_folder_of(from.as_deref());
-            match picker::pick()? {
-                picker::Picked::Project(dir) if exec => exec_session(&dir),
-                picker::Picked::Project(dir) => ok(Request::New { cwd: Some(dir), placement, pick: false, near_last: false }),
-                picker::Picked::Restore(index) => ok(Request::Restore { index }),
-                picker::Picked::Cancel => Ok(()),
+            let mut notice = None;
+            loop {
+                let (dir, cloud) = match picker::pick(notice.take(), cloud)? {
+                    picker::Picked::Project(dir) => (dir, false),
+                    picker::Picked::Cloud(dir) => (dir, true),
+                    picker::Picked::Restore(index) => {
+                        // Whatever didn't come back is said here, not lost with the pane.
+                        notice = match restore(index) {
+                            Ok(v) => v["reason"].as_str().map(String::from),
+                            Err(e) => Some(format!("{e:#}")),
+                        };
+                        match notice {
+                            Some(_) => continue,
+                            None => return Ok(()),
+                        }
+                    }
+                    picker::Picked::Cancel => return Ok(()),
+                };
+                return if exec {
+                    exec_session(&dir, if cloud { &["--teleport"] } else { &[] })
+                } else {
+                    ok(Request::New { cwd: Some(dir), placement, pick: false, near_last: false, cloud })
+                };
             }
         }
         Cmd::Rail => rail::run(),
@@ -879,16 +974,18 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::PopOut => ok(Request::PopOut),
         Cmd::GotoWorkspace { n } => ok(Request::GotoWorkspace { n }),
         Cmd::Palette => palette::run(),
-        Cmd::ConfirmClose { quit } => picker::confirm_close(quit),
+        Cmd::Act { argv } => palette::act(&argv),
+        Cmd::ConfirmClose { quit, windows } => picker::confirm_close(quit, windows),
         Cmd::RunSession {
             sid,
             resume,
             prompt,
+            teleport,
             from,
             extra,
         } => {
             enter_folder_of(from.as_deref());
-            std::process::exit(run_session::run(sid, resume, prompt, extra))
+            std::process::exit(run_session::run(sid, resume, prompt, teleport, extra))
         }
         Cmd::Hook => {
             hook::run();
@@ -921,6 +1018,7 @@ fn run(cmd: Cmd) -> Result<()> {
                     args: session_args,
                     sid: None,
                     minimized,
+                    cloud: false,
                 },
             ))
         }
@@ -952,6 +1050,11 @@ fn run(cmd: Cmd) -> Result<()> {
 fn main() {
     let cli = Cli::parse();
     let cmd = cli.cmd.unwrap_or(Cmd::Open { dir: None });
+    if matches!(cmd, Cmd::Ls | Cmd::Watch { .. } | Cmd::Panes | Cmd::Workspaces | Cmd::Tail { .. } | Cmd::Reply { .. } | Cmd::Doctor { .. }) {
+        // These print and are piped (`watch | head`): go quietly when the reader has gone.
+        // SAFETY: before any thread starts, back to the default every other program has.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     if let Err(e) = run(cmd) {
         eprintln!("claude-deck: {e:#}");
         std::process::exit(1);
@@ -1025,7 +1128,7 @@ mod tests {
         let c = Cli::try_parse_from(["claude-deck", "place", "abc", "--next-to", "4", "--side", "left"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::Place { next_to: Some(4), side: Some(Side::Left), .. })));
         let c = Cli::try_parse_from(["claude-deck", "new", "--placement", "hsplit", "--pick"]).unwrap();
-        assert!(matches!(c.cmd, Some(Cmd::New { placement: Placement::Hsplit, pick: true, dir: None, near_last: false })));
+        assert!(matches!(c.cmd, Some(Cmd::New { placement: Placement::Hsplit, pick: true, dir: None, near_last: false, cloud: false })));
         // What the rail's keys run (kitty.conf).
         let c = Cli::try_parse_from(["claude-deck", "new", "--near-last", "--placement", "vsplit"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::New { placement: Placement::Vsplit, near_last: true, .. })));
